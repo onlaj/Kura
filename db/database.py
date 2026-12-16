@@ -936,15 +936,13 @@ class Database:
         return first_item, second_item
 
     def _get_primary_item(self, album_id: int, rating_system: str):
-        """Pick the most informative under-compared item for this album."""
-        exclude_ids = list(self.last_pairs.get(album_id, ()))
+        """
+        Pick the most informative under-compared item for this album.
 
-        exclude_clause = ""
-        params = [album_id]
-        if exclude_ids:
-            placeholders = ",".join(["?"] * len(exclude_ids))
-            exclude_clause = f"AND id NOT IN ({placeholders})"
-            params += exclude_ids
+        Items from the previous pair are skipped when anything else is left;
+        in tiny albums (2 items) the exclusion is dropped so voting continues.
+        """
+        last_ids = list(self.last_pairs.get(album_id, ()))
 
         if rating_system == "elo":
             order_clause = "votes ASC, RANDOM()"
@@ -952,16 +950,27 @@ class Database:
             # Prefer uncertain (high phi), then under-voted
             order_clause = "glicko_phi DESC, votes ASC, RANDOM()"
 
-        query = f"""
-            SELECT id, path, rating, votes 
-            FROM media 
-            WHERE album_id = ?
-            {exclude_clause}
-            ORDER BY {order_clause}
-            LIMIT 1
-        """
-        self.cursor.execute(query, params)
-        return self.cursor.fetchone()
+        for exclude_ids in ((last_ids, []) if last_ids else ([],)):
+            exclude_clause = ""
+            params = [album_id]
+            if exclude_ids:
+                placeholders = ",".join(["?"] * len(exclude_ids))
+                exclude_clause = f"AND id NOT IN ({placeholders})"
+                params += exclude_ids
+
+            query = f"""
+                SELECT id, path, rating, votes
+                FROM media
+                WHERE album_id = ?
+                {exclude_clause}
+                ORDER BY {order_clause}
+                LIMIT 1
+            """
+            self.cursor.execute(query, params)
+            result = self.cursor.fetchone()
+            if result:
+                return result
+        return None
 
     def _rematch_exclusion_sql(self, first_id: int):
         """
@@ -984,16 +993,12 @@ class Database:
         """
         Pick an informative opponent: rating-nearby, prefer high uncertainty /
         low votes, avoid rematches when possible.
-        """
-        exclude_ids = list(self.last_pairs.get(album_id, ()))
-        exclude_ids.append(first_item[0])
 
-        exclude_clause = ""
-        base_params = [first_item[0], album_id]
-        if exclude_ids:
-            placeholders = ",".join(["?"] * len(exclude_ids))
-            exclude_clause = f"AND id NOT IN ({placeholders})"
-            base_params += exclude_ids
+        Items from the previous pair are skipped when any other opponent
+        exists; in tiny albums (2-3 items) the exclusion is dropped so voting
+        continues.
+        """
+        last_ids = [i for i in self.last_pairs.get(album_id, ()) if i != first_item[0]]
 
         rematch_sql = self._rematch_exclusion_sql(first_item[0])
 
@@ -1002,53 +1007,52 @@ class Database:
         else:
             order_tiebreak = "glicko_phi DESC, votes ASC, RANDOM()"
 
-        # Try with rematch exclusion first, then allow rematches as fallback
-        for avoid_rematches in (True, False):
-            for max_diff in (100, 200, None):
-                rating_clause = ""
-                params = list(base_params)
+        for exclude_ids in ((last_ids, []) if last_ids else ([],)):
+            exclude_clause = ""
+            base_params = [first_item[0], album_id]
+            if exclude_ids:
+                placeholders = ",".join(["?"] * len(exclude_ids))
+                exclude_clause = f"AND id NOT IN ({placeholders})"
+                base_params += exclude_ids
 
-                if max_diff is not None:
-                    rating_clause = "AND ABS(rating - ?) <= ?"
-                    params += [first_item[2], max_diff]
+            # Try with rematch exclusion first, then allow rematches as fallback.
+            # The last pass (rematches allowed, no rating window) matches any
+            # remaining item, so a None here means the exclusion left nothing.
+            for avoid_rematches in (True, False):
+                for max_diff in (100, 200, None):
+                    rating_clause = ""
+                    params = list(base_params)
 
-                rematch_clause = ""
-                if avoid_rematches:
-                    rematch_clause = rematch_sql
-                    params += [album_id, first_item[0], first_item[0]]
+                    if max_diff is not None:
+                        rating_clause = "AND ABS(rating - ?) <= ?"
+                        params += [first_item[2], max_diff]
 
-                # ORDER BY placeholder must be bound after WHERE placeholders
-                order_clause = f"ABS(rating - ?) ASC, {order_tiebreak}"
-                params += [first_item[2]]
+                    rematch_clause = ""
+                    if avoid_rematches:
+                        rematch_clause = rematch_sql
+                        params += [album_id, first_item[0], first_item[0]]
 
-                query = f"""
-                    SELECT id, path, rating, votes 
-                    FROM media 
-                    WHERE id != ? 
-                    AND album_id = ?
-                    {exclude_clause}
-                    {rating_clause}
-                    {rematch_clause}
-                    ORDER BY {order_clause}
-                    LIMIT 1
-                """
-                self.cursor.execute(query, params)
-                result = self.cursor.fetchone()
-                if result:
-                    return result
+                    # ORDER BY placeholder must be bound after WHERE placeholders
+                    order_clause = f"ABS(rating - ?) ASC, {order_tiebreak}"
+                    params += [first_item[2]]
 
-        # Absolute fallback
-        query = f"""
-            SELECT id, path, rating, votes 
-            FROM media 
-            WHERE id != ? 
-            AND album_id = ?
-            {exclude_clause}
-            ORDER BY RANDOM() 
-            LIMIT 1
-        """
-        self.cursor.execute(query, base_params)
-        return self.cursor.fetchone()
+                    query = f"""
+                        SELECT id, path, rating, votes
+                        FROM media
+                        WHERE id != ?
+                        AND album_id = ?
+                        {exclude_clause}
+                        {rating_clause}
+                        {rematch_clause}
+                        ORDER BY {order_clause}
+                        LIMIT 1
+                    """
+                    self.cursor.execute(query, params)
+                    result = self.cursor.fetchone()
+                    if result:
+                        return result
+
+        return None
 
     def close(self):
         """Close the database connection."""

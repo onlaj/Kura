@@ -174,6 +174,25 @@ class TestPairing:
             seen.add(edge)
         assert len(seen) == 20
 
+    @pytest.mark.parametrize("rating_system", ["glicko2", "elo"])
+    @pytest.mark.parametrize("size", [2, 3, 4])
+    def test_tiny_albums_keep_offering_pairs(self, tmp_path, rating_system, size):
+        """Previous-pair exclusion must not starve albums with 2-3 items."""
+        database = Database(str(tmp_path / "tiny.db"))
+        try:
+            album_id = database.create_album("Tiny", rating_system)
+            for i in range(size):
+                fpath = str(tmp_path / f"tiny_{i}.jpg")
+                open(fpath, "wb").close()
+                database.add_media(fpath, "image", album_id)
+            for _ in range(10):
+                left, right = database.get_pair_for_voting(album_id)
+                assert left and right
+                assert left[0] != right[0]
+                database.update_ratings(left[0], right[0], album_id)
+        finally:
+            database.close()
+
     def test_weighted_vote_inserts_single_edge(self, db):
         database, album_id = db
         left, right = database.get_pair_for_voting(album_id)
