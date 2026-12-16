@@ -14,7 +14,7 @@ import math
 import os
 import random
 import sys
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from core.elo import Rating
 from core.glicko2 import Glicko2Rating
 from core.reliability_calculator import ReliabilityCalculator
+from sim_pairing import PairingState, pick_production_pair
 
 DOCS_DIR = os.path.join(os.path.dirname(__file__), "..", "docs")
 SEEDS = [42, 123, 456, 508, 749, 862]
@@ -69,60 +70,37 @@ def old_calculate_reliability(n: int, v: int) -> float:
     )
 
 
-def _edge_key(a: Media, b: Media) -> Tuple[int, int]:
-    return (min(a.id, b.id), max(a.id, b.id))
-
-
-def pick_legacy(medias: List[Media], seen: Set[Tuple[int, int]]) -> Tuple[Media, Media]:
+def pick_legacy(medias: List[Media], state: PairingState) -> Tuple[Media, Media]:
+    """Legacy pairing: least-voted primary + uniformly random opponent."""
     min_votes = min(m.vote_count for m in medias)
     candidates = [m for m in medias if m.vote_count == min_votes]
     a = random.choice(candidates)
     b = random.choice([m for m in medias if m is not a])
+    state.record(a, b)
     return a, b
 
 
-def pick_smart_shared(medias: List[Media], seen: Set[Tuple[int, int]]) -> Tuple[Media, Media]:
+def pick_smart_shared(medias: List[Media], state: PairingState) -> Tuple[Media, Media]:
     """
-    Shared-outcome pairing for multi-method comparison.
+    Shared-outcome pairing for the multi-method comparison: production Elo
+    pairing (least-voted primary, Dynamic-Elo nearby opponent, widening
+    window, rematch avoidance, previous-pair exclusion).
 
-    Uses least-voted primary + Dynamic-Elo nearby opponents with rematch
-    avoidance. Glicko-φ-first pairing is Glicko-optimal and unfairly starves
-    Elo when all three systems share the same edges (Elo real reliability
-    collapses after ~90%). Production Glicko pairing is measured separately
-    in the pairing-delta graph via pick_smart_glicko().
+    Glicko-φ-first pairing is Glicko-optimal and unfairly starves Elo when all
+    three systems share the same edges. Note that keying the window on
+    Dynamic Elo still favours Dynamic Elo over Fixed Elo somewhat.
+    Production Glicko pairing is measured separately via pick_smart_glicko().
     """
-    min_votes = min(m.vote_count for m in medias)
-    candidates = [m for m in medias if m.vote_count == min_votes]
-    a = random.choice(candidates)
-    others = [m for m in medias if m is not a]
-    for max_diff in (100, 200, None):
-        pool = others
-        if max_diff is not None:
-            pool = [m for m in others if abs(m.elo_dyn - a.elo_dyn) <= max_diff] or others
-        fresh = [m for m in pool if _edge_key(a, m) not in seen]
-        pool = fresh or pool
-        pool = sorted(pool, key=lambda m: (abs(m.elo_dyn - a.elo_dyn), m.vote_count))
-        return a, pool[0]
-    return a, others[0]
+    return pick_production_pair(medias, state, rating=lambda m: m.elo_dyn)
 
 
-def pick_smart_glicko(medias: List[Media], seen: Set[Tuple[int, int]]) -> Tuple[Media, Media]:
-    """Production-like Glicko pairing: high φ primary, rating-nearby, no rematches."""
-    ordered = sorted(medias, key=lambda m: (-m.glicko["phi"], m.vote_count, random.random()))
-    a = ordered[0]
-    others = [m for m in medias if m is not a]
-    for max_diff in (100, 200, None):
-        pool = others
-        if max_diff is not None:
-            pool = [m for m in others if abs(m.glicko["mu"] - a.glicko["mu"]) <= max_diff] or others
-        fresh = [m for m in pool if _edge_key(a, m) not in seen]
-        candidates = fresh or pool
-        candidates = sorted(
-            candidates,
-            key=lambda m: (abs(m.glicko["mu"] - a.glicko["mu"]), -m.glicko["phi"], m.vote_count),
-        )
-        return a, candidates[0]
-    return a, others[0]
+def pick_smart_glicko(medias: List[Media], state: PairingState) -> Tuple[Media, Media]:
+    """Production Glicko pairing: high-φ primary, nearby opponent, no rematches."""
+    return pick_production_pair(
+        medias, state,
+        rating=lambda m: m.glicko["mu"],
+        phi=lambda m: m.glicko["phi"],
+    )
 
 
 def _first_crossings(series: List[Tuple[int, float]]) -> Dict[int, Optional[int]]:
@@ -143,8 +121,8 @@ def simulate_methods(
 ) -> dict:
     """
     Run one simulation updating Dynamic Elo, Fixed Elo, and Glicko on the same
-    objective outcomes. Smart mode uses least-voted + Elo-nearby rematch-aware
-    pairing so shared edges remain fair to all three rating systems.
+    objective outcomes. Smart mode uses production Elo pairing keyed on
+    Dynamic-Elo ratings (see pick_smart_shared).
     """
     if max_votes is None:
         max_votes = n * 100
@@ -152,7 +130,7 @@ def simulate_methods(
     original = [Media(i, n - i) for i in range(n)]
     medias = list(original)
     random.shuffle(medias)
-    seen: Set[Tuple[int, int]] = set()
+    state = PairingState()
     pick = pick_smart_shared if smart else pick_legacy
 
     curves = {
@@ -174,7 +152,7 @@ def simulate_methods(
 
     total_votes = 0
     while total_votes < max_votes:
-        a, b = pick(medias, seen)
+        a, b = pick(medias, state)
         if a.objective_score > b.objective_score:
             winner, loser = a, b
         else:
@@ -203,7 +181,6 @@ def simulate_methods(
 
         a.vote_count += 1
         b.vote_count += 1
-        seen.add(_edge_key(a, b))
         total_votes += 1
 
         if total_votes % CHECK_EVERY == 0:
@@ -323,11 +300,11 @@ def simulate_glicko_until(n: int, threshold: float, smart: bool, max_votes: int 
     original = [Media(i, n - i) for i in range(n)]
     medias = list(original)
     random.shuffle(medias)
-    seen: Set[Tuple[int, int]] = set()
+    state = PairingState()
     pick = pick_smart_glicko if smart else pick_legacy
     total = 0
     while total < max_votes:
-        a, b = pick(medias, seen)
+        a, b = pick(medias, state)
         winner, loser = (a, b) if a.objective_score > b.objective_score else (b, a)
         updated = Glicko2Rating(
             winner.glicko["mu"], winner.glicko["phi"], winner.glicko["sigma"],
@@ -338,7 +315,6 @@ def simulate_glicko_until(n: int, threshold: float, smart: bool, max_votes: int 
         loser.glicko = updated["b"]
         a.vote_count += 1
         b.vote_count += 1
-        seen.add(_edge_key(a, b))
         total += 1
         if total % 25 == 0:
             ranked = sorted(medias, key=lambda m: -m.glicko["mu"])

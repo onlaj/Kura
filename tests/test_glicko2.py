@@ -11,6 +11,7 @@ except ImportError:  # pragma: no cover - optional for __main__ scaling runs
 
 from core.elo import Rating
 from core.glicko2 import Glicko2Rating
+from sim_pairing import PairingState, pick_production_pair
 
 
 class Media:
@@ -50,30 +51,18 @@ def simulate_until_threshold(n: int, threshold: float, max_votes: int = 100000) 
     total_votes = 0
     elo_reached = None
     glicko_reached = None
-    seen = set()
+    state = PairingState()
+    # Check often enough that small albums are actually resolved
+    # (a fixed 50-vote step made n=10/20 rows meaningless).
+    check_every = max(5, min(50, n // 4))
 
     while total_votes < max_votes and (elo_reached is None or glicko_reached is None):
-        # Shared fair pairing: least-voted primary + Elo-nearby opponent,
-        # avoiding rematches when alternatives exist. (Glicko-φ-first pairing
-        # is production-optimal for Glicko alone but starves Elo when both
-        # systems share the same edges — see generate_reliability_graphs.py.)
-        min_votes = min(m.vote_count for m in medias)
-        candidates = [m for m in medias if m.vote_count == min_votes]
-        media_a = random.choice(candidates)
-        others = [m for m in medias if m is not media_a]
-
-        def edge_key(x, y):
-            return (min(x.id, y.id), max(x.id, y.id))
-
-        media_b = None
-        for max_diff in (100, 200, None):
-            pool = others
-            if max_diff is not None:
-                pool = [m for m in others if abs(m.elo - media_a.elo) <= max_diff] or others
-            fresh = [m for m in pool if edge_key(media_a, m) not in seen]
-            pool = fresh or pool
-            media_b = random.choice(pool)
-            break
+        # Shared fair pairing: production Elo pairing (least-voted primary,
+        # Elo-nearby opponent, widening window, rematch avoidance, previous-
+        # pair exclusion). Glicko-φ-first pairing is production-optimal for
+        # Glicko alone but starves Elo when both systems share the same
+        # edges — see generate_reliability_graphs.py.
+        media_a, media_b = pick_production_pair(medias, state, rating=lambda m: m.elo)
 
         # Determine winner based on objective score
         if media_a.objective_score > media_b.objective_score:
@@ -99,11 +88,9 @@ def simulate_until_threshold(n: int, threshold: float, max_votes: int = 100000) 
         # Update vote counts
         media_a.vote_count += 1
         media_b.vote_count += 1
-        seen.add(edge_key(media_a, media_b))
         total_votes += 1
 
-        # Check reliability every 50 votes
-        if total_votes % 50 == 0:
+        if total_votes % check_every == 0:
             # Check ELO reliability
             if elo_reached is None:
                 sorted_elo = sorted(medias, key=lambda x: -x.elo)
@@ -148,8 +135,8 @@ def test_reliability_scaling():
                 elo_votes.append(sim_results["elo_votes"])
                 glicko_votes.append(sim_results["glicko_votes"])
 
-            results[(threshold, 'elo')].append((n, int(np.mean(elo_votes))))
-            results[(threshold, 'glicko2')].append((n, int(np.mean(glicko_votes))))
+            results[(threshold, 'elo')].append((n, int(round(np.mean(elo_votes)))))
+            results[(threshold, 'glicko2')].append((n, int(round(np.mean(glicko_votes)))))
 
     # Create plot
     plt.figure(figsize=(12, 8))

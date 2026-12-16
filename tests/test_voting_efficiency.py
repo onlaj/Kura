@@ -3,13 +3,14 @@ Unit tests for voting efficiency: reliability calibration, Glicko volatility,
 uncertainty-aware pairing, and rematch exclusion.
 """
 import random
-from typing import List, Set, Tuple
+from typing import List
 
 import pytest
 
 from core.glicko2 import Glicko2Rating
 from core.reliability_calculator import ReliabilityCalculator
 from db.database import Database
+from sim_pairing import PairingState, pick_production_pair
 
 
 def compute_real_reliability(original_order, current_order) -> float:
@@ -36,7 +37,7 @@ class SimMedia:
         self.vote_count = 0
 
 
-def _pick_pair_legacy(medias: List[SimMedia], seen: Set[Tuple[int, int]]):
+def _pick_pair_legacy(medias: List[SimMedia], state: PairingState):
     """Old pairing: least-voted + random opponent (no rematch avoidance)."""
     min_votes = min(m.vote_count for m in medias)
     candidates = [m for m in medias if m.vote_count == min_votes]
@@ -45,38 +46,21 @@ def _pick_pair_legacy(medias: List[SimMedia], seen: Set[Tuple[int, int]]):
     return a, b
 
 
-def _pick_pair_smart(medias: List[SimMedia], seen: Set[Tuple[int, int]]):
-    """New pairing: high-phi primary, rating-nearby opponent, avoid rematches."""
-    ordered = sorted(medias, key=lambda m: (-m.phi, m.vote_count, random.random()))
-    a = ordered[0]
-    others = [m for m in medias if m is not a]
-
-    def edge_key(x, y):
-        return (min(x.id, y.id), max(x.id, y.id))
-
-    for max_diff in (100, 200, None):
-        pool = others
-        if max_diff is not None:
-            pool = [m for m in others if abs(m.mu - a.mu) <= max_diff] or others
-        fresh = [m for m in pool if edge_key(a, m) not in seen]
-        candidates = fresh or pool
-        candidates = sorted(
-            candidates, key=lambda m: (abs(m.mu - a.mu), -m.phi, m.vote_count)
-        )
-        return a, candidates[0]
-    return a, others[0]
+def _pick_pair_smart(medias: List[SimMedia], state: PairingState):
+    """Production Glicko pairing: high-phi primary, nearby opponent, avoid rematches."""
+    return pick_production_pair(medias, state, rating=lambda m: m.mu, phi=lambda m: m.phi)
 
 
 def simulate_glicko(n: int, threshold: float, smart: bool, max_votes: int = 50000) -> int:
     original = [SimMedia(i, n - i) for i in range(n)]
     medias = list(original)
     random.shuffle(medias)
-    seen: Set[Tuple[int, int]] = set()
+    state = PairingState()
     total_votes = 0
     pick = _pick_pair_smart if smart else _pick_pair_legacy
 
     while total_votes < max_votes:
-        a, b = pick(medias, seen)
+        a, b = pick(medias, state)
         if a.objective_score > b.objective_score:
             winner, loser = a, b
         else:
@@ -95,7 +79,6 @@ def simulate_glicko(n: int, threshold: float, smart: bool, max_votes: int = 5000
         )
         a.vote_count += 1
         b.vote_count += 1
-        seen.add((min(a.id, b.id), max(a.id, b.id)))
         total_votes += 1
 
         if total_votes % 25 == 0:
