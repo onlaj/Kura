@@ -3,25 +3,22 @@ import math
 import os
 import time
 
-from PyQt6.QtCore import Qt, QTimer, QUrl
-from PyQt6.QtGui import QMovie, QIcon, QKeyEvent
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QIcon, QKeyEvent, QPixmap
 from PyQt6.QtWidgets import (QVBoxLayout, QHBoxLayout, QPushButton,
                              QLabel, QScrollArea, QGridLayout, QFrame, QMessageBox,
                              QComboBox, QWidget, QSizePolicy, QCheckBox, QLineEdit,
-                             QProgressDialog)
+                             QProgressDialog, QApplication)
 
-try:
-    import send2trash
-    SEND2TRASH_AVAILABLE = True
-except ImportError:
-    SEND2TRASH_AVAILABLE = False
-
-from core.media_loader import ThreadedMediaLoader
+from core.media_loader import ThreadedMediaLoader, PreviewLoader, classify_media, preview_max_edge
 from core.media_utils import AspectRatioWidget
 from core.media_utils import set_file_info, handle_video_single_click, handle_video_events
 from core.preview_handler import MediaPreview
 from core.media_workers import MediaDeleteWorker
+from core.file_delete import delete_file, paths_equal, release_qmediaplayer, release_qmovie
+from core.media_handler import ScalableLabel
 from gui.loading_overlay import LoadingOverlay
+from gui.failed_delete_dialog import FailedDeleteDialog, failed_file_entry
 from db.database import get_database_path
 
 logger = logging.getLogger(__name__)
@@ -123,11 +120,9 @@ class MediaFrame(QFrame):
     def cleanup(self):
         """Release any resources (e.g., video players) used by this frame."""
         if hasattr(self, 'video_player') and self.video_player:
-            self.video_player.stop()
-            self.video_player.setSource(QUrl())  # Clear the source
+            release_qmediaplayer(self.video_player)
         if hasattr(self, 'gif_movie') and self.gif_movie:
-            self.gif_movie.stop()
-            self.gif_movie.setFileName("")  # Clear the file name
+            release_qmovie(self.gif_movie)
 
 
 # noinspection PyUnresolvedReferences
@@ -140,6 +135,8 @@ class RankingTab(QWidget):
         self.delete_callback = delete_callback
         self.db = db  # Store the db object
         self.preview = MediaPreview(self)
+        self.release_callback = None
+        self.ui_refresh_callback = None
 
         self.current_page = 1
         self.per_page = 12
@@ -184,6 +181,12 @@ class RankingTab(QWidget):
         self.threaded_loader.media_loaded.connect(self._on_media_result)
         self.threaded_loader.all_media_loaded.connect(self._on_all_media_loaded)
         self.threaded_loader.progress_updated.connect(self.loading_overlay.increment_progress)
+        self._results_by_path = {}
+
+        self._preview_loader = PreviewLoader()
+        self._preview_loader.preview_ready.connect(self._on_preview_ready)
+        self._preview_request_id = 0
+        self.preview.finished.connect(self._on_preview_dialog_closed)
 
         # Buffer of MediaLoadResult objects waiting to become widgets. Frames
         # are inserted in small time-budgeted batches by a timer so the UI
@@ -376,8 +379,14 @@ class RankingTab(QWidget):
 
     def close_preview(self):
         """Handle preview closing"""
+        self._preview_loader.cancel()
+        self._preview_request_id = 0
         if self.preview.isVisible():
             self.preview.close()
+
+    def _on_preview_dialog_closed(self, *_args):
+        self._preview_loader.cancel()
+        self._preview_request_id = 0
 
     def keyPressEvent(self, event: QKeyEvent):
         """Handle ESC key to close preview"""
@@ -472,7 +481,9 @@ class RankingTab(QWidget):
 
         path = result.file_path
         try:
-            video_player, media_player = self.media_handler.create_video_player(path)
+            video_player, media_player = self.media_handler.create_video_player(
+                path, thumbnail=result.thumbnail
+            )
         except Exception as e:
             logger.error(f"Error creating video player for {path}: {e}")
             return
@@ -542,34 +553,93 @@ class RankingTab(QWidget):
 
 
     def show_preview(self, media_path, media_player=None):
-        """Show media preview overlay with navigation"""
-        # Find index of current media
+        """Show media preview overlay with navigation, without full-res UI-thread decode."""
         self.current_preview_index = -1
         for i, (_, path, _, _) in enumerate(self.current_images):
             if path == media_path:
                 self.current_preview_index = i
                 break
 
-        media = self.media_handler.load_media(media_path)
         self.media_handler.pause_all_videos()
+        self._preview_loader.cancel()
+        cached = self._results_by_path.get(media_path)
+        media_type = classify_media(media_path)
 
-        if isinstance(media, AspectRatioWidget):
+        if media_type == 'video':
+            self._show_video_preview(
+                media_path,
+                thumbnail=cached.thumbnail if cached else None,
+                aspect_ratio=cached.aspect_ratio if cached else 16 / 9,
+                media_player=media_player,
+            )
+        elif media_type == 'gif':
+            self._show_gif_preview(
+                media_path,
+                aspect_ratio=cached.aspect_ratio if cached else None,
+            )
+        else:
+            if cached and cached.thumbnail is not None and not cached.thumbnail.isNull():
+                self._show_image_preview_widget(cached.thumbnail, cached.aspect_ratio, media_path)
+            else:
+                self._show_preview_placeholder(media_path)
+            self._preview_request_id = self._preview_loader.load(
+                media_path, preview_max_edge(self)
+            )
+
+        self.preview.set_navigation_callbacks(
+            on_prev=self.show_previous_preview if self.can_show_previous() else None,
+            on_next=self.show_next_preview if self.can_show_next() else None
+        )
+
+    def _show_preview_placeholder(self, media_path):
+        placeholder = QLabel("Loading...")
+        placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        placeholder.setStyleSheet("color: white; font-size: 18px;")
+        self.preview.show_media(placeholder, enable_navigation=True, media_path=media_path)
+
+    def _show_image_preview_widget(self, image, aspect_ratio, media_path):
+        pixmap = QPixmap.fromImage(image)
+        label = ScalableLabel()
+        label.setPixmap(pixmap)
+        wrapped = AspectRatioWidget(label, aspect_ratio)
+        self.preview.show_media(wrapped, enable_navigation=True, media_path=media_path)
+
+    def _show_gif_preview(self, media_path, aspect_ratio=None):
+        media = self.media_handler.create_gif_widget(media_path, aspect_ratio=aspect_ratio)
+        if media is None:
+            return
+        if isinstance(media, tuple):
+            self.preview.show_media(
+                media[0], gif_movie=media[1], enable_navigation=True, media_path=media_path
+            )
+        else:
             self.preview.show_media(media, enable_navigation=True, media_path=media_path)
-        elif isinstance(media, tuple) and media[0].__class__.__name__ == 'AspectRatioWidget':
-            if isinstance(media[1], QMovie):  # GIF
-                self.preview.show_media(media[0], gif_movie=media[1], enable_navigation=True, media_path=media_path)
-            else:  # Video
-                self.preview.show_media(
-                    media[0],
-                    video_player=media[1],
-                    enable_navigation=True,
-                    media_path=media_path,
-                    thumbnail_media_player=media_player
-                )
-                # Add event filter to video preview
-                media[0].installEventFilter(self.preview)
 
-        # Set up navigation callbacks
+    def _show_video_preview(self, media_path, thumbnail=None, aspect_ratio=16 / 9,
+                            media_player=None):
+        try:
+            video_player, player = self.media_handler.create_video_player(
+                media_path, thumbnail=thumbnail
+            )
+        except Exception as e:
+            logger.error(f"Error creating preview player for {media_path}: {e}")
+            return
+        wrapped = AspectRatioWidget(video_player, aspect_ratio)
+        self.preview.show_media(
+            wrapped,
+            video_player=player,
+            enable_navigation=True,
+            media_path=media_path,
+            thumbnail_media_player=media_player,
+        )
+        wrapped.installEventFilter(self.preview)
+
+    def _on_preview_ready(self, result):
+        if result.request_id != self._preview_request_id:
+            return
+        if result.media_type != 'image' or result.image is None or result.image.isNull():
+            return
+        self._show_image_preview_widget(result.image, result.aspect_ratio, result.file_path)
         self.preview.set_navigation_callbacks(
             on_prev=self.show_previous_preview if self.can_show_previous() else None,
             on_next=self.show_next_preview if self.can_show_next() else None
@@ -705,6 +775,7 @@ class RankingTab(QWidget):
         self._insert_timer.stop()
         self._pending_lazy_video = None
         self.lazy_video_timer.stop()
+        self._results_by_path.clear()
 
         # Clear existing grid first
         for i in reversed(range(self.grid_layout.count())):
@@ -772,6 +843,7 @@ class RankingTab(QWidget):
             index = result.index
             if index < len(self.current_images):
                 id, path, rating, votes = self.current_images[index]
+                self._results_by_path[path] = result
                 frame = self.create_image_frame(
                     index + 1,  # rank
                     id,
@@ -813,6 +885,7 @@ class RankingTab(QWidget):
 
         # Reset flags and hide loading overlay
         self.new_votes_since_last_refresh = False
+        self.new_files_since_last_refresh = False
         self.loading_overlay.hide()
 
         # Handle pending preview navigation after load
@@ -851,85 +924,61 @@ class RankingTab(QWidget):
         """Set the flag indicating that there are new votes."""
         self.new_votes_since_last_refresh = True
 
-    def _cleanup_media_resources(self, file_path: str):
-        """Release all resources associated with a media file."""
+    def release_media_path(self, file_path: str):
+        """Release grid players, GIFs, and preview handles for a media file."""
+        self.media_handler.release_path(file_path)
         for i in range(self.grid_layout.count()):
             item = self.grid_layout.itemAt(i)
-            if item and item.widget():
-                widget = item.widget()
-                if hasattr(widget, 'cleanup'):
-                    widget.cleanup()
+            if item and item.widget() and hasattr(item.widget(), 'cleanup'):
+                item.widget().cleanup()
 
-                # Close preview if it's showing this file
-                if self.preview.isVisible() and hasattr(self.preview, 'current_media_path'):
-                    if self.preview.current_media_path == file_path:
-                        self.preview.close()
+        if self.preview.current_media_path and paths_equal(self.preview.current_media_path, file_path):
+            self.preview.close()
 
-    def _delete_file(self, file_path: str) -> bool:
-        """
-        Attempt to delete a file from disk, preferring trash bin.
-        Returns True if successful, False otherwise.
-        """
-        try:
-            if os.path.exists(file_path):
-                self._cleanup_media_resources(file_path)
-                
-                # Try to move to trash first
-                if SEND2TRASH_AVAILABLE:
-                    try:
-                        send2trash.send2trash(file_path)
-                        logger.info(f"File moved to trash: {file_path}")
-                        return True
-                    except Exception as trash_error:
-                        logger.warning(f"Failed to move to trash, attempting permanent deletion: {trash_error}")
-                        # Fall back to permanent deletion
-                        os.remove(file_path)
-                        logger.info(f"File permanently deleted: {file_path}")
-                        return True
-                else:
-                    # Fall back to permanent deletion if send2trash not available
-                    os.remove(file_path)
-                    logger.info(f"File permanently deleted (send2trash not available): {file_path}")
-                    return True
-            else:
-                logger.warning(f"File not found: {file_path}")
-                return False
-        except Exception as e:
-            logger.error(f"Error deleting file {file_path}: {e}")
-            self.deletion_errors.append((file_path, str(e)))
-            return False
+    def _release_for_delete(self, file_path: str):
+        """Release this file everywhere in the app, then let Qt close OS handles."""
+        if self.release_callback:
+            self.release_callback(file_path)
+        else:
+            self.release_media_path(file_path)
+            QApplication.processEvents()
 
     def _show_deletion_errors(self):
-        """Show error dialog for failed deletions."""
-        if self.deletion_errors:
-            error_msg = "Failed to delete the following files:\n\n"
-            for file_path, error in self.deletion_errors:
-                error_msg += f"• {os.path.basename(file_path)}: {error}\n"
+        """Show the review dialog for files that could not be deleted from disk."""
+        if not self.deletion_errors:
+            return
+        dialog = FailedDeleteDialog(
+            self.db,
+            self.deletion_errors,
+            parent=self,
+            release_callback=self.release_callback or self._release_for_delete,
+        )
+        if self.ui_refresh_callback:
+            dialog.files_changed.connect(self.ui_refresh_callback)
+        else:
+            dialog.files_changed.connect(self.refresh_rankings)
+        dialog.exec()
+        self.deletion_errors.clear()
 
-            msg = QMessageBox()
-            msg.setIcon(QMessageBox.Icon.Warning)
-            msg.setWindowTitle("Deletion Errors")
-            msg.setText(error_msg)
-            msg.exec()
-            self.deletion_errors.clear()
-
-    def _handle_media_deletion(self, media_id: int, file_path: str, delete_file: bool, recalculate: bool = True):
+    def _handle_media_deletion(self, media_id: int, file_path: str, delete_from_disk: bool, recalculate: bool = True):
         """
         Handle the deletion of a media item.
+        Disk delete (when requested) happens first; the database row is removed only if the file is gone.
         Returns True if the database deletion was successful.
         """
         try:
-            # Delete from database
+            if delete_from_disk:
+                self._release_for_delete(file_path)
+                ok, error = delete_file(file_path, pump_events=True)
+                if not ok:
+                    self.deletion_errors.append(failed_file_entry(media_id, file_path, error))
+                    return False
+
             self.delete_callback(media_id, recalculate=recalculate)
-
-            # Delete file if requested
-            if delete_file:
-                self._delete_file(file_path)
-
             return True
         except Exception as e:
             logger.error(f"Error deleting media {media_id}: {e}")
-            self.deletion_errors.append((file_path, str(e)))
+            self.deletion_errors.append(failed_file_entry(media_id, file_path, str(e)))
             return False
 
     def confirm_delete(self, media_id: int, file_path: str):
@@ -949,9 +998,11 @@ class RankingTab(QWidget):
         )
 
         if msg.exec() == QMessageBox.StandardButton.Yes:
-            self._handle_media_deletion(media_id, file_path, delete_file_checkbox.isChecked())
+            ok = self._handle_media_deletion(media_id, file_path, delete_file_checkbox.isChecked())
             self._show_deletion_errors()
-            self.refresh_rankings()
+            if not ok:
+                # Successful deletes already refresh via on_media_changed
+                self.refresh_rankings()
 
     def delete_selected_items(self):
         """Delete multiple selected items using background thread."""
@@ -985,8 +1036,8 @@ class RankingTab(QWidget):
             for media_id in list(self.checked_items):
                 file_path = self.db.get_media_path(media_id)
                 if file_path:
-                    # Clean up resources (video players, previews) in main thread
-                    self._cleanup_media_resources(file_path)
+                    if delete_files:
+                        self._release_for_delete(file_path)
                     media_items.append((media_id, file_path))
 
             if not media_items:
@@ -1006,7 +1057,11 @@ class RankingTab(QWidget):
                 self
             )
             self.delete_progress.setWindowModality(Qt.WindowModality.WindowModal)
+            self.delete_progress.setAutoClose(False)
+            self.delete_progress.setAutoReset(False)
             self.delete_progress.show()
+
+            self._pending_delete_paths = {media_id: path for media_id, path in media_items}
 
             # Reset errors
             self.deletion_errors = []
@@ -1020,25 +1075,23 @@ class RankingTab(QWidget):
             self.delete_worker.file_deleted.connect(self._on_file_deleted)
             self.delete_worker.progress.connect(self._on_delete_progress)
             self.delete_worker.finished.connect(self._on_delete_finished)
+            self.delete_progress.canceled.connect(self.delete_worker.cancel)
             self.delete_worker.start()
 
     def _on_file_deleted(self, media_id, success, error_message):
         """Handle individual file deletion result."""
         if success:
             self.checked_items.discard(media_id)
-        else:
-            if error_message:
-                file_path = self.db.get_media_path(media_id)
-                if file_path:
-                    self.deletion_errors.append((file_path, error_message))
+        elif error_message:
+            file_path = self.db.get_media_path(media_id)
+            if not file_path:
+                file_path = getattr(self, '_pending_delete_paths', {}).get(media_id)
+            self.deletion_errors.append(failed_file_entry(media_id, file_path, error_message))
 
     def _on_delete_progress(self, current, total):
         """Update progress dialog."""
         if self.delete_progress:
             self.delete_progress.setValue(current)
-            if self.delete_progress.wasCanceled():
-                if self.delete_worker:
-                    self.delete_worker.cancel()
 
     def _on_delete_finished(self, success_count, error_count):
         """Handle completion of batch deletion."""
@@ -1053,10 +1106,11 @@ class RankingTab(QWidget):
         self.select_all_button.setEnabled(True)
 
         # Show any errors that occurred
+        had_errors = bool(self.deletion_errors)
         self._show_deletion_errors()
 
-        # Show success message
-        if success_count > 0:
+        # Show success message unless the failed-delete dialog was shown
+        if success_count > 0 and not had_errors:
             QMessageBox.information(
                 self,
                 "Deletion Complete",
@@ -1065,10 +1119,14 @@ class RankingTab(QWidget):
 
         # Refresh the display
         self.uncheck_all()
-        self.refresh_rankings()
+        if success_count > 0 and self.ui_refresh_callback:
+            self.ui_refresh_callback()
+        else:
+            self.refresh_rankings()
 
         # Clean up worker
         self.delete_worker = None
+        self._pending_delete_paths = {}
 
     def show_error(self, message):
         """Show error dialog"""
@@ -1125,6 +1183,7 @@ class RankingTab(QWidget):
             self._is_programmatic_change = False  # Reset the flag
 
     def set_active_album(self, album_id: int):
-        """Set the active album and refresh rankings."""
+        """Switch album and mark rankings stale. Load happens on tab visit."""
         self.active_album_id = album_id
-        self.refresh_rankings(force_refresh=True)
+        self.invalidate_total_media_count_cache()
+        self.new_files_since_last_refresh = True
