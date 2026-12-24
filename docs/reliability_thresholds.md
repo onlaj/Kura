@@ -147,7 +147,7 @@ The last few percent are clearly expensive. At n=50, Glicko2 needs ~70 votes to 
 ## 3.3 Addressing Subjective Intransitivity and Condorcet Cycles
 While the current reliability calculations assume an objective ground-truth ranking, real-world subjective evaluations may produce [Condorcet cycles](https://en.wikipedia.org/wiki/Condorcet_paradox), where preferences are intransitive (e.g., A > B, B > C, C > A). These cycles can distort the perceived reliability of the ranking system.
 
-More generally, all simulations in §2 assume a voter who never contradicts the ground truth. Even without cycles, real voters are inconsistent on close pairs. That slows convergence and caps attainable real reliability below 100%, and it may narrow the gap between Glicko2 and Elo. Simulating noisy voters (e.g. a Bradley–Terry model, where the chance that the better item wins grows with the quality gap) is the most important missing experiment.
+More generally, all simulations in §2 assume a voter who never contradicts the ground truth. Even without cycles, real voters are inconsistent on close pairs. That slows convergence and caps attainable real reliability below 100%, and it may narrow the gap between Glicko2 and Elo. Simulating noisy voters (e.g. a Bradley–Terry model, where the chance that the better item wins grows with the quality gap) is the most important missing experiment. **This experiment has now been run, together with Condorcet-cycle voters: see [noisy_voters_and_cycles.md](noisy_voters_and_cycles.md).** In short, the UI calculator overstates reliability by up to ~15 points under noise, and the cycle-correction ideas below are revisited there (§5.7).
 
 **Potential future improvements to address this include:**
 
