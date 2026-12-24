@@ -3,7 +3,7 @@ import logging
 import os
 import sqlite3
 from pathlib import Path
-from typing import List, Tuple, Optional
+from typing import Iterable, List, Tuple, Optional
 
 from core.reliability_calculator import ReliabilityCalculator
 
@@ -267,11 +267,18 @@ class Database:
         except sqlite3.IntegrityError:
             return False
 
-    def _recalculate_ratings(self):
-        # Get all albums
-        albums = self.get_albums()
-        for album in albums:
-            album_id = album[0]
+    def _recalculate_ratings(self, album_ids: Optional[Iterable[int]] = None):
+        """
+        Replay the vote history to rebuild ratings.
+
+        Args:
+            album_ids: Albums to rebuild. None rebuilds every album; callers
+                that know which albums changed should pass them, because a
+                replay costs time proportional to each album's vote count.
+        """
+        if album_ids is None:
+            album_ids = [album[0] for album in self.get_albums()]
+        for album_id in sorted(set(album_ids)):
             rating_system = self.get_album_rating_system(album_id)
 
             if rating_system == "elo":
@@ -306,6 +313,7 @@ class Database:
 
         ratings = {row[0]: 1200 for row in
                    self.cursor.execute("SELECT id FROM media WHERE album_id = ?", (album_id,))}
+        vote_counts = dict.fromkeys(ratings, 0)
 
         # Process each vote with historical context
         for idx, (winner_id, loser_id, weight) in enumerate(votes):
@@ -328,18 +336,14 @@ class Database:
             new_ratings = rating.get_new_ratings()
             ratings[winner_id] = new_ratings['a']
             ratings[loser_id] = new_ratings['b']
+            vote_counts[winner_id] += 1
+            vote_counts[loser_id] += 1
 
-            self.cursor.execute("""
-                UPDATE media
-                SET votes = votes + 1
-                WHERE id IN (?, ?)
-            """, (winner_id, loser_id))
-
-        # Update final ratings
-        for media_id, rating in ratings.items():
-            self.cursor.execute("""
-                UPDATE media SET rating = ? WHERE id = ?
-            """, (rating, media_id))
+        # Write final ratings and vote counts in one pass
+        self.cursor.executemany(
+            "UPDATE media SET rating = ?, votes = ? WHERE id = ?",
+            [(rating, vote_counts[media_id], media_id) for media_id, rating in ratings.items()]
+        )
 
         self.conn.commit()
 
@@ -418,9 +422,15 @@ class Database:
         self.conn.commit()
 
 
+    def get_media_album_id(self, media_id: int) -> Optional[int]:
+        """Album that a media record belongs to, or None if it does not exist."""
+        self.cursor.execute("SELECT album_id FROM media WHERE id = ?", (media_id,))
+        row = self.cursor.fetchone()
+        return row[0] if row else None
+
     def delete_media(self, media_id: int, recalculate: bool = True) -> Optional[str]:
         """
-        Delete a media file and optionally recalculate all ratings.
+        Delete a media file and optionally recalculate its album's ratings.
 
         Args:
             media_id: ID of the media to delete
@@ -436,6 +446,7 @@ class Database:
             self.cursor.execute("SELECT path, album_id FROM media WHERE id = ?", (media_id,))
             result = self.cursor.fetchone()
             if not result:
+                self.conn.rollback()
                 return None
             media_path, album_id = result
 
@@ -448,9 +459,9 @@ class Database:
             # Delete the media record
             self.cursor.execute("DELETE FROM media WHERE id = ?", (media_id,))
 
-            # Recalculate all ratings (if requested)
+            # Rebuild ratings for the item's own album only (if requested)
             if recalculate:
-                self._recalculate_ratings()
+                self._recalculate_ratings([album_id])
 
             self.cursor.execute(
                 "UPDATE albums SET total_media = total_media - 1 WHERE id = ?",
@@ -756,7 +767,7 @@ class Database:
                 )
 
             if recalculate:
-                self._recalculate_ratings()
+                self._recalculate_ratings(album_counts.keys())
 
             self.conn.commit()
             return len(existing_ids)
@@ -897,13 +908,22 @@ class Database:
         return self.cursor.fetchall(), total
 
     def delete_votes(self, vote_ids: List[int]):
-        """Delete multiple votes and recalculate ratings once"""
+        """Delete multiple votes and recalculate the affected albums once"""
+        vote_ids = list(vote_ids)
         try:
             self.conn.execute("BEGIN")
+            album_ids = set()
+            for start in range(0, len(vote_ids), 500):
+                chunk = vote_ids[start:start + 500]
+                placeholders = ",".join(["?"] * len(chunk))
+                self.cursor.execute(
+                    f"SELECT DISTINCT album_id FROM votes WHERE id IN ({placeholders})", chunk
+                )
+                album_ids.update(row[0] for row in self.cursor.fetchall())
             # Delete votes
             self.cursor.executemany("DELETE FROM votes WHERE id = ?", [(vid,) for vid in vote_ids])
-            # Recalculate ratings
-            self._recalculate_ratings()
+            # Recalculate only the albums that lost votes
+            self._recalculate_ratings(album_ids)
             self.conn.commit()
             return True
         except Exception as e:

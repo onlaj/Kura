@@ -13,8 +13,9 @@ from core.media_utils import set_file_info, handle_video_single_click, handle_vi
 from core.preview_handler import MediaPreview
 from core.media_utils import AspectRatioWidget
 from core.video_player import VideoPlayer
-from core.file_delete import delete_file, paths_equal, release_qmediaplayer, release_qmovie
+from core.file_delete import paths_equal, release_qmediaplayer, release_qmovie
 from gui.failed_delete_dialog import FailedDeleteDialog, failed_file_entry
+from gui.single_delete import SingleMediaDelete
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +219,7 @@ class VotingTab(QWidget):
 
         # Track deletion errors
         self.deletion_errors = []
+        self._single_delete = None
 
         self.setup_ui()
 
@@ -671,15 +673,36 @@ class VotingTab(QWidget):
         )
 
         if msg.exec() == QMessageBox.StandardButton.Yes:
-            db_deleted = self._handle_media_deletion(media_id, file_path, delete_file_checkbox.isChecked())
-            self._show_deletion_errors()
-            if db_deleted:
-                # delete_callback already ran on_media_changed, which reloads this tab
-                return
-            if not self.ranking_tab.db.get_media_path(media_id):
-                self.load_new_pair()
+            self._start_single_delete(media_id, file_path, delete_file_checkbox.isChecked())
+
+    def _start_single_delete(self, media_id: int, file_path: str, delete_from_disk: bool):
+        """
+        Delete one item on a worker thread (disk first when requested; the
+        database row is removed only if the file is gone). Its album's ratings
+        are rebuilt there too, so a large album does not freeze voting.
+        """
+        if delete_from_disk:
+            self._release_for_delete(file_path)
+        self._single_delete = SingleMediaDelete(
+            self, self.ranking_tab.db.db_path, media_id, file_path, delete_from_disk,
+            lambda deleted, error: self._on_single_delete_done(media_id, file_path, deleted, error),
+        )
+
+    def _on_single_delete_done(self, media_id: int, file_path: str, deleted: bool, error: str):
+        self._single_delete = None
+        if deleted:
+            # The worker used its own connection: mark views stale, reload this tab
+            if self.ui_refresh_callback:
+                self.ui_refresh_callback()
             else:
-                self._reload_current_pair_display()
+                self.load_new_pair()
+            return
+        self.deletion_errors.append(failed_file_entry(media_id, file_path, error))
+        self._show_deletion_errors()
+        if not self.ranking_tab.db.get_media_path(media_id):
+            self.load_new_pair()
+        else:
+            self._reload_current_pair_display()
 
     def _reload_current_pair_display(self):
         """Reload the current pair after handles were released for a failed disk delete."""
@@ -718,27 +741,6 @@ class VotingTab(QWidget):
         else:
             self.release_media_path(file_path)
             QApplication.processEvents()
-
-    def _handle_media_deletion(self, media_id: int, file_path: str, delete_from_disk: bool, recalculate: bool = True):
-        """
-        Handle the deletion of a media item.
-        Disk delete (when requested) happens first; the database row is removed only if the file is gone.
-        Returns True if the database deletion was successful.
-        """
-        try:
-            if delete_from_disk:
-                self._release_for_delete(file_path)
-                ok, error = delete_file(file_path, pump_events=True)
-                if not ok:
-                    self.deletion_errors.append(failed_file_entry(media_id, file_path, error))
-                    return False
-
-            self.ranking_tab.delete_callback(media_id, recalculate=recalculate)
-            return True
-        except Exception as e:
-            logger.error(f"Error deleting media {media_id}: {e}")
-            self.deletion_errors.append(failed_file_entry(media_id, file_path, str(e)))
-            return False
 
     def _show_deletion_errors(self):
         """Show the review dialog for files that could not be deleted from disk."""

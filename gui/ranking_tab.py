@@ -15,10 +15,11 @@ from core.media_utils import AspectRatioWidget
 from core.media_utils import set_file_info, handle_video_single_click, handle_video_events
 from core.preview_handler import MediaPreview
 from core.media_workers import MediaDeleteWorker
-from core.file_delete import delete_file, paths_equal, release_qmediaplayer, release_qmovie
+from core.file_delete import paths_equal, release_qmediaplayer, release_qmovie
 from core.media_handler import ScalableLabel
 from gui.loading_overlay import LoadingOverlay
 from gui.failed_delete_dialog import FailedDeleteDialog, failed_file_entry
+from gui.single_delete import SingleMediaDelete
 from db.database import get_database_path
 
 logger = logging.getLogger(__name__)
@@ -213,6 +214,7 @@ class RankingTab(QWidget):
 
         self.deletion_errors = []
         self.delete_worker = None
+        self._single_delete = None
         self.delete_progress = None
 
     def setup_ui(self):
@@ -960,26 +962,31 @@ class RankingTab(QWidget):
         dialog.exec()
         self.deletion_errors.clear()
 
-    def _handle_media_deletion(self, media_id: int, file_path: str, delete_from_disk: bool, recalculate: bool = True):
+    def _start_single_delete(self, media_id: int, file_path: str, delete_from_disk: bool):
         """
-        Handle the deletion of a media item.
-        Disk delete (when requested) happens first; the database row is removed only if the file is gone.
-        Returns True if the database deletion was successful.
+        Delete one item on a worker thread (disk first when requested; the
+        database row is removed only if the file is gone). Its album's ratings
+        are rebuilt there too, so a large album does not freeze the UI.
         """
-        try:
-            if delete_from_disk:
-                self._release_for_delete(file_path)
-                ok, error = delete_file(file_path, pump_events=True)
-                if not ok:
-                    self.deletion_errors.append(failed_file_entry(media_id, file_path, error))
-                    return False
+        if delete_from_disk:
+            self._release_for_delete(file_path)
+        self._single_delete = SingleMediaDelete(
+            self, self.db.db_path, media_id, file_path, delete_from_disk,
+            lambda deleted, error: self._on_single_delete_done(media_id, file_path, deleted, error),
+        )
 
-            self.delete_callback(media_id, recalculate=recalculate)
-            return True
-        except Exception as e:
-            logger.error(f"Error deleting media {media_id}: {e}")
-            self.deletion_errors.append(failed_file_entry(media_id, file_path, str(e)))
-            return False
+    def _on_single_delete_done(self, media_id: int, file_path: str, deleted: bool, error: str):
+        self._single_delete = None
+        if deleted:
+            # The worker used its own connection: mark every view stale
+            if self.ui_refresh_callback:
+                self.ui_refresh_callback()
+            else:
+                self.refresh_rankings()
+            return
+        self.deletion_errors.append(failed_file_entry(media_id, file_path, error))
+        self._show_deletion_errors()
+        self.refresh_rankings()
 
     def confirm_delete(self, media_id: int, file_path: str):
         """Show delete confirmation dialog for a single item."""
@@ -998,11 +1005,7 @@ class RankingTab(QWidget):
         )
 
         if msg.exec() == QMessageBox.StandardButton.Yes:
-            ok = self._handle_media_deletion(media_id, file_path, delete_file_checkbox.isChecked())
-            self._show_deletion_errors()
-            if not ok:
-                # Successful deletes already refresh via on_media_changed
-                self.refresh_rankings()
+            self._start_single_delete(media_id, file_path, delete_file_checkbox.isChecked())
 
     def delete_selected_items(self):
         """Delete multiple selected items using background thread."""

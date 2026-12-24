@@ -240,7 +240,7 @@ class MediaDeleteWorker(QThread):
     progress = pyqtSignal(int, int)  # current, total
     finished = pyqtSignal(int, int)  # success_count, error_count
 
-    def __init__(self, media_items, delete_from_disk, db_path=None):
+    def __init__(self, media_items, delete_from_disk, db_path=None, attempts=BATCH_ATTEMPTS):
         """
         Initialize the worker.
         
@@ -248,11 +248,16 @@ class MediaDeleteWorker(QThread):
             media_items: List of tuples (media_id, file_path)
             delete_from_disk: Whether to delete files from disk
             db_path: Path to database (optional)
+            attempts: Disk-delete attempts per file. Batches use BATCH_ATTEMPTS
+                so one locked file cannot stall the run; a single delete can
+                afford the default retries (the UI thread keeps processing
+                events meanwhile, so released handles still close).
         """
         super().__init__()
         self.media_items = media_items
         self.delete_from_disk = delete_from_disk
         self.db_path = db_path or get_database_path()
+        self.attempts = attempts
         self._cancelled = False
 
     def cancel(self):
@@ -269,7 +274,7 @@ class MediaDeleteWorker(QThread):
         db = Database(self.db_path)
 
         try:
-            db_deletes = 0
+            touched_albums = set()
             for index, (media_id, file_path) in enumerate(self.media_items):
                 if self._cancelled:
                     break
@@ -280,7 +285,7 @@ class MediaDeleteWorker(QThread):
                 try:
                     if self.delete_from_disk and file_path:
                         ok, disk_error = delete_file(
-                            file_path, pump_events=False, attempts=BATCH_ATTEMPTS
+                            file_path, pump_events=False, attempts=self.attempts
                         )
                         if not ok:
                             error_message = disk_error or "File still exists after delete"
@@ -290,10 +295,12 @@ class MediaDeleteWorker(QThread):
                             self.progress.emit(index + 1, total)
                             continue
 
+                    album_id = db.get_media_album_id(media_id)
                     deleted_path = db.delete_media(media_id, recalculate=False)
                     if deleted_path is None and db.get_media_path(media_id):
                         raise RuntimeError("Database record could not be removed")
-                    db_deletes += 1
+                    if album_id is not None:
+                        touched_albums.add(album_id)
                     success = True
                     success_count += 1
                 except Exception as e:
@@ -307,10 +314,10 @@ class MediaDeleteWorker(QThread):
                 # Emit progress
                 self.progress.emit(index + 1, total)
 
-            # Recalculate ratings once after all deletions
-            if db_deletes:
+            # Recalculate the affected albums once after all deletions
+            if touched_albums:
                 try:
-                    db._recalculate_ratings()
+                    db._recalculate_ratings(touched_albums)
                 except Exception as e:
                     logger.error(f"Error recalculating ratings: {e}")
 

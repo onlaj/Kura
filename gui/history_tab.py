@@ -338,25 +338,14 @@ class HistoryTab(QWidget):
 
         reply = QMessageBox.question(
             self, "Confirm Delete",
-            f"Delete {len(self.selected_votes)} votes? This will recalculate all ratings.",
+            f"Delete {len(self.selected_votes)} votes? This will recalculate the affected album's ratings.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
 
         if reply == QMessageBox.StandardButton.Yes:
             try:
-                # Start transaction
-                self.db.conn.execute("BEGIN")
-
-                # Delete selected votes
-                self.db.cursor.executemany(
-                    "DELETE FROM votes WHERE id = ?",
-                    [(vid,) for vid in self.selected_votes]
-                )
-
-                # Recalculate ratings once
-                self.db._recalculate_ratings()
-
-                self.db.conn.commit()
+                # Deletes the votes and replays only the albums they belonged to
+                self.db.delete_votes(list(self.selected_votes))
 
                 # Clear selection and refresh
                 self.selected_votes.clear()
@@ -366,7 +355,6 @@ class HistoryTab(QWidget):
                     self.parent().ranking_tab.refresh_rankings()
 
             except Exception as e:
-                self.db.conn.rollback()
                 QMessageBox.critical(self, "Error", f"Failed to delete votes: {str(e)}")
 
     def change_items_per_page(self, value):
