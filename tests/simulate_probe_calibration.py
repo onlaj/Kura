@@ -2,8 +2,9 @@
 Can repeat probes calibrate the bootstrap reliability estimate?
 (docs/noisy_voters_and_cycles.md §5.1 / §5.5)
 
-Every PROBE_EVERY-th vote re-asks a pair voted on recently (recent pairs are
-close in rating under production pairing, where voters are inconsistent).
+About 5% of votes re-ask an earlier pair, chosen by the same rule as
+Database._get_probe_pair: a pair voted on once, from the last max(50, n) votes
+but not the newest 20 (which a real voter may still remember).
 The probe answer is an ordinary vote. The observed repeat-agreement rate then
 picks the BT prior strength: for each candidate prior, the fitted model
 predicts how often the probed pairs should repeat their first answer,
@@ -36,6 +37,7 @@ sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 from core.elo import Rating  # noqa: E402
 from core.glicko2 import Glicko2Rating  # noqa: E402
 from core.reliability_calculator import ReliabilityCalculator  # noqa: E402
+from db.database import PROBE_MIN_GAP, PROBE_MIN_WINDOW, PROBE_RATE  # noqa: E402
 from sim_pairing import PairingState, pick_production_pair  # noqa: E402
 from simulate_noisy_voters import Item, make_bt, make_deterministic, make_mood  # noqa: E402
 import validate_reliability_large as vrl  # noqa: E402
@@ -44,8 +46,6 @@ from validate_reliability_large import aggregate, bootstrap, bt_fit, concordance
 vrl.MAX_ITERS = 3000  # orderings settle long before this; caps weak-prior fits on consistent data
 
 VPI_CHECKS = (2, 5, 10, 20, 30)
-PROBE_EVERY = 20          # 5% of votes
-RECENT_WINDOW = 1.0       # probe pairs come from the last RECENT_WINDOW * n votes
 MIN_PROBES = 30
 PRIOR_GRID = (3.0, 1.0, 0.3, 0.1, 0.03)  # strongest (most conservative) first
 CONFIDENCE_Z = 1.64                        # one-sided 95% lower bound
@@ -104,10 +104,14 @@ def run(args):
     rows = []
 
     for v in range(1, max(checks) + 1):
-        probe = probing and v % PROBE_EVERY == 0 and len(history) > 1
+        candidates = []
+        if probing and rng.random() < PROBE_RATE:
+            window = history[-max(PROBE_MIN_WINDOW, n):-PROBE_MIN_GAP]
+            candidates = [k for k in window if sum(pairs[k]) == 1
+                          and k // n not in state.last and k % n not in state.last]
+        probe = bool(candidates)
         if probe:
-            window = history[-max(50, int(RECENT_WINDOW * n)):]
-            key = rng.choice(window)
+            key = rng.choice(candidates)
             i, j = key // n, key % n
             a, b = by_id[i], by_id[j]
             state.last = (i, j)
@@ -125,7 +129,7 @@ def run(args):
             probes.append((i, j, first[key], low_won))
         else:
             first.setdefault(key, low_won)
-            history.append(key)
+        history.append(key)
         cell = pairs.setdefault(key, [0, 0])
         cell[0 if low_won else 1] += 1
 
@@ -196,7 +200,7 @@ def main():
             return np.array([np.nanmean(c) if np.isfinite(c).any() else np.nan for c in vals.T])
         return np.nanmean([[row[key] for row in r["rows"]] for r in rs], axis=0)
 
-    print(f"n = {n}, probes = 1 in {PROBE_EVERY} votes, {len(SEEDS)} seeds, prior grid {grid}\n")
+    print(f"n = {n}, probes = {PROBE_RATE:.0%} of votes, {len(SEEDS)} seeds, prior grid {grid}\n")
     print("| Voter | Method | Votes/item | Probes | Repeat agreement | Chosen prior (mean) | UI calc | "
           "Bootstrap, prior 1 | Bootstrap, probe-calibrated | Real BT (calibrated, with probes) | "
           "Real BT (prior 1, no probes) |")

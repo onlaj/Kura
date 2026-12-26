@@ -245,21 +245,22 @@ What this means:
 
 **Calibrating the prior with repeat probes** ([`tests/simulate_probe_calibration.py`](../tests/simulate_probe_calibration.py); n=200; 6 seeds; both rating systems; each run repeated without probes to measure their cost):
 
-1. Every 20th vote re-asks a pair from the last n votes. Those pairs are close in rating, which is where voters are inconsistent. The answer counts as a normal vote.
+1. About 5% of votes re-ask an earlier pair, chosen by the rule the app uses (§5.5): voted on once so far, from the last n votes but not the newest 20. Those pairs are close in rating, which is where voters are inconsistent. The answer counts as a normal vote.
 2. For each candidate prior (1, 0.3, 0.1, 0.03), the BT fit predicts how often the probed pairs should repeat their first answer: the mean of p² + (1 − p)².
 3. Use the **strongest** prior whose prediction reaches the one-sided 95% lower confidence bound (Wilson) of the observed repeat rate. Sampling noise from few probes therefore pushes towards caution. Below 30 probes, use prior 1.
 4. Run the parametric bootstrap with that prior. Nothing here is fitted to the simulated voters.
 
 | Voters | Fixed prior 1, no probes: mean / worst over / at 30 votes per item | Probe-calibrated: mean / worst over / at 30 votes per item | Accuracy change caused by the probes |
 |---|---|---|---|
-| Consistent | −11.7 / −2.3 / −7.9 | −3.5 / +0.1 / **−0.2** | −0.9 mean, −4.2 worst (at 5 votes per item) |
-| Noisy (BT spreads 3.0 / 1.5 / 1.0 / 0.75) | −2.6 / +3.1 / −0.9 | −1.7 / +3.7 / −0.6 | −0.4 mean, −1.6 worst |
-| Mood (genuine cycles) | +2.8 / +4.1 / +3.4 | +4.0 / **+6.4** / +5.5 | −0.2 mean |
+| Consistent | −11.7 / −2.3 / −7.9 | −3.4 / +0.1 / **−0.3** | −1.0 mean, −4.7 worst (at 5 votes per item) |
+| Noisy (BT spreads 3.0 / 1.5 / 1.0 / 0.75) | −2.6 / +3.1 / −0.9 | −1.8 / +2.6 / −0.7 | 0.0 mean, −1.2 worst |
+| Mood (genuine cycles) | +2.8 / +4.1 / +3.4 | +4.6 / **+6.7** / +5.5 | −0.5 mean, −1.6 worst |
 
-- **The consistent-voter problem is solved** once about 30 probes exist (≈ 3 votes per item at 5%): a well-sorted Glicko album now reads 97.3–97.7% against 97.5–97.8% real, instead of 84–85%.
-- **Safety is kept under noise**, including at a noise level (spread 1.0) used in no earlier experiment: never more than 3.7 points high.
-- **The mood voter reads up to 6.4 points high.** Its pairs are won either always or 2 times in 3, which BT cannot represent, so late in the run the calibration picks a weak prior. That is worse than the fixed prior (+4.1) but far better than today's calculator (+13.6 mean, +17.9 worst).
-- **Probes cost little accuracy:** about half a point on average. The largest loss (−4.2) is for consistent voters at 5 votes per item, where repeats carry no information.
+- **The consistent-voter problem is solved** once about 30 probes exist (≈ 3 votes per item at 5%): a well-sorted Glicko album now reads 97.1–97.6% against 97.6–97.8% real, instead of 84–85%.
+- **Safety is kept under noise**, including at a noise level (spread 1.0) used in no earlier experiment: never more than 2.6 points high.
+- **The mood voter reads up to 6.7 points high.** Its pairs are won either always or 2 times in 3, which BT cannot represent, so late in the run the calibration picks a weak prior. That is worse than the fixed prior (+4.1) but far better than today's calculator (+13.6 mean, +17.9 worst).
+- **Probes cost little accuracy:** nothing measurable for noisy voters, about 1 point on average for consistent ones. The largest loss (−4.7) is for consistent voters at 5 votes per item, where repeats carry no information.
+- **The first version of this test** used a simpler rule: exactly every 20th vote, with no 20-vote gap, and pairs could be probed repeatedly. The results were similar (worst over: noisy +3.7, mood +6.4), so the estimate does not depend on these details.
 - **One choice was made after seeing results:** the first run also offered prior 3.0. It added no safety (worst +3.0 vs +3.1) but made noisy albums read up to 8 points low, so it was dropped. The held-out spread-1.0 voter was kept in the re-run to check this did not overfit.
 
 **Revised recommendation:**
@@ -268,7 +269,7 @@ What this means:
 3. Show the probe-calibrated bootstrap as the reliability figure. Use prior 1 until 30 probes exist, and keep `min(vote-count curve, estimate)` as a guard.
 4. Do not promise "94% = done" to voters whose measured repeat rate is low. Show the measured consistency instead (§5.5).
 
-**Not yet tested:** real users may *remember* a recent pair and repeat their answer from memory. That would inflate the measured consistency, and with it the estimate. Drawing probes from older pairs or spacing them out may help, at the cost of less informative (more distant) pairs. Check this with real usage data before trusting the calibrated figure fully.
+**Not yet tested:** real users may *remember* a recent pair and repeat their answer from memory. That would inflate the measured consistency, and with it the estimate. The app therefore never re-asks one of the newest 20 votes. Whether that gap is long enough is unknown; a longer one would give less informative (more distant) pairs. Check this with real usage data before trusting the calibrated figure fully.
 
 Related changes:
 - **Drop the mean-φ blend** (§3.2). It moves the estimate the wrong way under noise. The effect is small, but it carries no information about voter consistency.
@@ -313,7 +314,9 @@ Under noise the gain is small (+0–0.6 points), so present this as robustness a
 
 **Status:** the inputs (BT variances, bootstrap orders) are computed and validated in §5.1. The tiering rule itself and its effect on perceived churn are untested.
 
-### 5.5 Consistency probes: a small share of deliberate repeats *(high priority: 5.1 depends on it; partly tested)*
+### 5.5 Consistency probes: a small share of deliberate repeats *(implemented; 5.1 depends on it)*
+
+**Status: implemented** in `Database._get_probe_pair`. Each served pair has a 5% chance of being a repeat, drawn from pairs voted on exactly once within the last max(50, n) votes, excluding the newest 20 votes and the items just shown. Left and right are shuffled. The answer is an ordinary vote, so no schema change was needed. `Database.get_vote_consistency` derives the repeat rate from the history; it ignores double votes that older versions stored as two rows. The rate is **not shown in the app yet**; that belongs with §5.1. Preferring cycle-closing pairs was not implemented.
 
 **Problem:** the app cannot tell a careless voter from a careful one, or noise cycles from real ones (§4.3).
 
@@ -322,7 +325,7 @@ Under noise the gain is small (+0–0.6 points), so present this as robustness a
 - **Separate noise cycles from real ones:** cycle edges confirmed on repeat are real; edges that flip were noise.
 - Feed the BT fit, which uses repeated pairs naturally.
 
-**Evidence:** §4.3 shows the probe separates the two cleanly (100% vs 60–70% confirmation). A 5% schedule of recent-pair probes costs about half a point of accuracy on average, and its repeat rate is enough to calibrate the reliability estimate (§5.1, "Calibrating the prior with repeat probes"). Preferring cycle-closing pairs was not simulated.
+**Evidence:** §4.3 shows the probe separates the two cleanly (100% vs 60–70% confirmation). A 5% share of probes costs at most about 1 point of accuracy on average, and its repeat rate is enough to calibrate the reliability estimate (§5.1, "Calibrating the prior with repeat probes"). Preferring cycle-closing pairs was not simulated.
 
 ### 5.6 Let users say "too close to call" *(low priority; untested)*
 
@@ -357,7 +360,7 @@ Cost per countermeasure:
 | 5.2 BT ranking | none, if run in the background | warm re-fit ≤ 0.13 s; cold ≤ 0.5 s | Keep per-album pair counts in memory (no reload per vote); write scores to an indexed `media` column so ranking-tab sorting and paging stay in SQL. A cold fit on album open is faster than the recalculation users already wait for after deleting a vote |
 | 5.3 Per-item decaying K | slightly *less* than today | none | Uses the item's `votes` column instead of counting album media and votes on every vote |
 | 5.4 Tiers | none | O(n × refits), negligible on top of the bootstrap | Derived from the bootstrap resamples; store a tier id per item |
-| 5.5 Consistency probes | ≤ 0.1 ms (earlier pairs of the primary item, indexed) to 11 ms (`ORDER BY RANDOM()` over 150,000 votes) | none | Choose from the primary item's own history. Search for cyclic triangles only around that item, never across the whole album |
+| 5.5 Consistency probes | on ~5% of pairs: 0.2 ms (200 items / 6,000 votes), 0.7 ms (1,000 / 30,000), 4 ms (5,000 / 150,000), measured | reading the repeat rate: 3 / 15 / 82 ms | Implemented. Do not read the repeat rate on every vote |
 | 5.6 Tie answer | none | none | Needs a draw flag in `votes` (schema migration) |
 
 **Rule of thumb:** nothing here needs to touch the vote path. Elo/Glicko pairing and updates stay exactly as they are. Everything new runs in a debounced background job whose worst case at 5,000 items / 150,000 votes is about 1 s, and well under 0.3 s for albums up to 1,000 items.

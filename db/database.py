@@ -1,6 +1,7 @@
 # db/database.py
 import logging
 import os
+import random
 import sqlite3
 from pathlib import Path
 from typing import Iterable, List, Tuple, Optional
@@ -8,6 +9,12 @@ from typing import Iterable, List, Tuple, Optional
 from core.reliability_calculator import ReliabilityCalculator
 
 logger = logging.getLogger(__name__)
+
+# Consistency probes: now and then re-ask a pair that was already voted on, to
+# measure how often the voter repeats their answer (docs/noisy_voters_and_cycles.md §5.5).
+PROBE_RATE = 0.05        # share of served pairs
+PROBE_MIN_GAP = 20       # skip the newest votes, which the voter may still remember
+PROBE_MIN_WINDOW = 50    # look back over max(this, album size) votes
 
 
 def get_database_path():
@@ -1036,10 +1043,20 @@ class Database:
         albums; least-voted for Elo. Opponent: always rating-nearby, preferring
         uncertain / under-voted items, excluding previously compared edges when
         alternatives exist.
+
+        About one pair in 20 is instead a repeat of an earlier one (see
+        _get_probe_pair). It is drawn at random rather than counted, because
+        pairs are preloaded before the current vote is stored.
         """
         media_count = self.get_total_media_count(album_id)
         if media_count < 2:
             return None, None
+
+        if random.random() < PROBE_RATE:
+            probe = self._get_probe_pair(album_id, media_count)
+            if probe:
+                self.last_pairs[album_id] = (probe[0][0], probe[1][0])
+                return probe
 
         rating_system = self.get_album_rating_system(album_id)
         first_item = self._get_primary_item(album_id, rating_system)
@@ -1052,6 +1069,74 @@ class Database:
 
         self.last_pairs[album_id] = (first_item[0], second_item[0])
         return first_item, second_item
+
+    def _get_probe_pair(self, album_id: int, media_count: int) -> Optional[Tuple[tuple, tuple]]:
+        """
+        Pick an earlier pair to ask again, or None if there is no suitable one.
+
+        Fairly recent pairs are used because they were close in rating, which
+        is where voters are inconsistent. Pairs already repeated, and items
+        from the previous pair, are skipped. Sides are shuffled so the answer
+        cannot be repeated by position.
+        """
+        self.cursor.execute(
+            "SELECT winner_id, loser_id FROM votes WHERE album_id = ? "
+            "ORDER BY id DESC LIMIT ? OFFSET ?",
+            (album_id, max(PROBE_MIN_WINDOW, media_count) - PROBE_MIN_GAP, PROBE_MIN_GAP)
+        )
+        last_ids = set(self.last_pairs.get(album_id, ()))
+        candidates = [pair for pair in self.cursor.fetchall() if not last_ids & set(pair)]
+        random.shuffle(candidates)
+
+        for pair in candidates[:20]:
+            a, b = pair
+            self.cursor.execute(
+                # Two lookups: an OR would make SQLite scan all the album's votes
+                "SELECT (SELECT COUNT(*) FROM votes WHERE album_id = ? AND winner_id = ? AND loser_id = ?)"
+                " + (SELECT COUNT(*) FROM votes WHERE album_id = ? AND winner_id = ? AND loser_id = ?)",
+                (album_id, a, b, album_id, b, a)
+            )
+            if self.cursor.fetchone()[0] != 1:
+                continue
+            self.cursor.execute(
+                "SELECT id, path, rating, votes FROM media WHERE id IN (?, ?)", (a, b)
+            )
+            items = self.cursor.fetchall()
+            if len(items) == 2:
+                random.shuffle(items)
+                return items[0], items[1]
+        return None
+
+    def get_vote_consistency(self, album_id: int) -> Tuple[int, int]:
+        """
+        How often the voter gave the same answer when a pair came up again.
+
+        Derived from the vote history, so it stays correct after deletions and
+        also counts repeats from small albums that ran out of new pairs. Each
+        later vote on a pair is compared with the pair's first vote. A repeat
+        directly after the same pair is ignored: older versions stored a double
+        vote as two rows, which would look like a perfect repeat.
+
+        Reads the whole history; do not call it on every vote.
+
+        Returns:
+            Tuple[int, int]: (repeats answered the same way, all repeats)
+        """
+        self.cursor.execute(
+            "SELECT winner_id, loser_id FROM votes WHERE album_id = ? ORDER BY id", (album_id,)
+        )
+        first_winner = {}
+        previous = None
+        agreed = total = 0
+        for winner, loser in self.cursor.fetchall():
+            pair = (winner, loser) if winner < loser else (loser, winner)
+            if pair not in first_winner:
+                first_winner[pair] = winner
+            elif pair != previous:
+                total += 1
+                agreed += first_winner[pair] == winner
+            previous = pair
+        return agreed, total
 
     def _get_primary_item(self, album_id: int, rating_system: str):
         """

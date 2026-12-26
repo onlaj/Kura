@@ -31,7 +31,7 @@ Basically, it's useful any time personal taste matters more than objective metri
 
 Kura also:
 - Shows you the least-voted (Elo) or least-certain (Glicko-2) items first
-- Avoids repeating pairs you've already compared
+- Avoids repeating pairs you've already compared, except for about 1 in 20, which it asks again to check how consistent your choices are
 - Tracks how settled the rankings are with a reliability score
 
 
