@@ -235,11 +235,13 @@ class AlbumsTab(QWidget):
         # Update description when selection changes
         def update_description(index):
             if system_combo.currentData() == "glicko2":
-                desc_label.setText("Glicko2: Advanced system that considers rating certainty and "
-                                   "volatility. Better for large collections and infrequent voters.")
+                desc_label.setText("Glicko2: Picks pairs by how uncertain each item's rating is. "
+                                   "Usually needs fewer votes. The final ranking is calculated "
+                                   "from all your votes either way.")
             else:
-                desc_label.setText("Elo: Simple pairwise comparison system. Classic method used in "
-                                   "chess rankings. Good for small collections.")
+                desc_label.setText("Elo: Picks pairs by showing the least-voted items first. Simple, "
+                                   "classic method from chess. The final ranking is calculated "
+                                   "from all your votes either way.")
 
         system_combo.currentIndexChanged.connect(update_description)
         update_description(0)  # Initial update

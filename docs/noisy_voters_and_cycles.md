@@ -287,7 +287,15 @@ Related changes:
 
 Under noise the gain is small (+0–0.6 points), so present this as robustness and order independence rather than extra accuracy.
 
-**Cost:** one fit per ranking refresh: a cold fit takes ≤ 0.5 s at 5,000 items / 150,000 votes, about 5× faster than today's `_recalculate_glicko2` replay. A warm re-fit after new votes takes ≤ 0.13 s (§5.8). It also makes album export/import, recalculation and vote deletion trivially consistent, because the ranking becomes a pure function of the vote history.
+**Status: implemented** in `core/bradley_terry.py` and `Database.refresh_bt_scores`. The Ranking tab sorts by and shows the BT score (1200 + 173.72 × log-strength); Elo/Glicko still choose the pairs. Scores are refitted when the ranking is loaded, only if the album's votes or items changed, and on the UI thread rather than in a background worker. Measured time to load a ranking page, including reading votes and writing scores:
+
+| Items / votes | First load | Nothing changed | After 1 new vote | After 100 new votes |
+|---|---|---|---|---|
+| 200 / 6,000 | 12 ms | 0.4 ms | 8 ms | 10 ms |
+| 1,000 / 30,000 | 76 ms | 1.4 ms | 35 ms | 56 ms |
+| 5,000 / 150,000 | 575 ms | 6.6 ms | 185 ms | 247 ms |
+
+**Cost (solver only, from the benchmark):** one fit per ranking refresh: a cold fit takes ≤ 0.5 s at 5,000 items / 150,000 votes, about 5× faster than today's `_recalculate_glicko2` replay. A warm re-fit after new votes takes ≤ 0.13 s (§5.8). It also makes album export/import, recalculation and vote deletion trivially consistent, because the ranking becomes a pure function of the vote history.
 
 ### 5.3 Elo: replace the global K switch with per-item decaying K *(medium priority; tested)*
 

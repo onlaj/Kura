@@ -42,6 +42,7 @@ class Database:
         """Create indices for efficient sorting and filtering."""
         indices = [
             "CREATE INDEX IF NOT EXISTS idx_media_rating ON media (rating)",
+            "CREATE INDEX IF NOT EXISTS idx_media_bt_score ON media (album_id, bt_score)",
             "CREATE INDEX IF NOT EXISTS idx_media_votes ON media (votes)",
             "CREATE INDEX IF NOT EXISTS idx_media_path ON media (path)",  # For filename sorting
             "CREATE INDEX IF NOT EXISTS idx_media_file_size ON media (file_size)",
@@ -78,6 +79,19 @@ class Database:
             if 'modified_at' not in columns:
                 logger.info("Adding 'modified_at' column to 'media' table.")
                 self.cursor.execute("ALTER TABLE media ADD COLUMN modified_at DATETIME")
+                self.conn.commit()
+
+            # Bradley-Terry ranking score, derived from the votes table.
+            # NULL until the album is first ranked (see refresh_bt_scores).
+            if 'bt_score' not in columns:
+                logger.info("Adding 'bt_score' column to 'media' table.")
+                self.cursor.execute("ALTER TABLE media ADD COLUMN bt_score REAL")
+                self.conn.commit()
+
+            self.cursor.execute("PRAGMA table_info(albums)")
+            if 'bt_signature' not in [info[1] for info in self.cursor.fetchall()]:
+                logger.info("Adding 'bt_signature' column to 'albums' table.")
+                self.cursor.execute("ALTER TABLE albums ADD COLUMN bt_signature TEXT")
                 self.conn.commit()
 
             self.cursor.execute("PRAGMA table_info(votes)")
@@ -796,11 +810,93 @@ class Database:
         total = self.cursor.fetchone()[0]
         return albums, total
 
+    def _bt_signature(self, album_id: int) -> str:
+        """
+        Identify the votes and items an album's BT scores were fitted to.
+
+        IDs are AUTOINCREMENT and votes are never edited in place, so any
+        added or deleted vote or item changes a count or a maximum ID.
+        """
+        parts = []
+        for table in ("votes", "media"):
+            self.cursor.execute(
+                f"SELECT COUNT(*), COALESCE(MAX(id), 0) FROM {table} WHERE album_id = ?", (album_id,)
+            )
+            parts.extend(self.cursor.fetchone())
+        return ":".join(str(part) for part in parts)
+
+    def refresh_bt_scores(self, album_id: int) -> bool:
+        """
+        Refit an album's Bradley-Terry scores if its votes or items changed.
+
+        Elo/Glicko ratings are untouched: they keep steering pair selection.
+
+        Returns:
+            bool: True if the scores were refitted, False if already current
+                or if another connection is writing (retried on the next call)
+        """
+        signature = self._bt_signature(album_id)
+        self.cursor.execute("SELECT bt_signature FROM albums WHERE id = ?", (album_id,))
+        row = self.cursor.fetchone()
+        if row is None or row[0] == signature:
+            return False
+
+        from core import bradley_terry
+
+        self.cursor.execute(
+            "SELECT id, bt_score FROM media WHERE album_id = ? ORDER BY id", (album_id,)
+        )
+        media = self.cursor.fetchall()
+        index = {media_id: k for k, (media_id, _) in enumerate(media)}
+
+        self.cursor.execute(
+            "SELECT winner_id, loser_id, weight FROM votes WHERE album_id = ?", (album_id,)
+        )
+        votes = [
+            (index[winner], index[loser], weight)
+            for winner, loser, weight in self.cursor.fetchall()
+            if winner in index and loser in index and winner != loser
+        ]
+        winners, losers, weights = zip(*votes) if votes else ((), (), ())
+
+        # Start from the previous scores: a few new votes then converge quickly
+        previous = [bradley_terry.RATING_CENTER if score is None else score for _, score in media]
+        scores = bradley_terry.to_rating(bradley_terry.fit(
+            winners, losers, len(media), weights=weights,
+            initial=bradley_terry.from_rating(previous),
+        ))
+
+        # Viewing the ranking must not hang or fail while a background worker
+        # holds the write lock, so give up quickly and keep the old scores.
+        busy_timeout = self.cursor.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.cursor.execute("PRAGMA busy_timeout = 250")
+        try:
+            self.cursor.executemany(
+                "UPDATE media SET bt_score = ? WHERE id = ?",
+                [(float(score), media_id) for score, (media_id, _) in zip(scores, media)]
+            )
+            self.cursor.execute(
+                "UPDATE albums SET bt_signature = ? WHERE id = ?", (signature, album_id)
+            )
+            self.conn.commit()
+        except sqlite3.OperationalError as e:
+            self.conn.rollback()
+            if "locked" not in str(e):
+                raise
+            logger.warning(f"Ranking scores not updated, database busy: {e}")
+            return False
+        finally:
+            self.cursor.execute(f"PRAGMA busy_timeout = {int(busy_timeout)}")
+        return True
+
     def get_rankings_page(self, page: int, per_page: int = 50, media_type: str = "all",
                           album_id: int = 1, sort_by: str = "rating", sort_order: str = "DESC",
                           search_query: str = None) -> Tuple[List[tuple], int]:
         """
         Get a page of ranked media items with sorting and search options.
+
+        The rating returned (and sorted by) is the Bradley-Terry score, which
+        is brought up to date first if the album changed since the last fit.
 
         Args:
             page: Page number (1-based)
@@ -813,15 +909,17 @@ class Database:
         """
         # Validate and sanitize sort parameters
         valid_sort_columns = {
-            'rating': 'rating',
+            'rating': 'bt_score',
             'votes': 'votes',
             'file_name': 'path',  # Sort by path for file name
             'file_size': 'file_size',
             'created_at': 'created_at',
             'modified_at': 'modified_at'
         }
-        sort_column = valid_sort_columns.get(sort_by, 'rating')
+        sort_column = valid_sort_columns.get(sort_by, 'bt_score')
         sort_direction = 'DESC' if sort_order.upper() == 'DESC' else 'ASC'
+
+        self.refresh_bt_scores(album_id)
 
         # Build query components
         where_clauses = ["album_id = ?"]
@@ -851,10 +949,10 @@ class Database:
 
         # Build main query
         query = f"""
-            SELECT id, path, rating, votes 
+            SELECT id, path, COALESCE(bt_score, 1200), votes 
             FROM media 
             WHERE {where_statement}
-            ORDER BY {sort_column} {sort_direction}
+            ORDER BY {sort_column} {sort_direction}, id
             LIMIT ? OFFSET ?
         """
 

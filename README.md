@@ -6,7 +6,7 @@
  [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
 
-Kura (pronounced "KOO-rah") is a Python tool for sorting images and videos by comparing them two at a time. It uses the Elo ranking system, the same one used in chess. It's useful when you have too many photos to sort manually and want more nuance than simple star ratings.
+Kura (pronounced "KOO-rah") is a Python tool for sorting images and videos by comparing them two at a time. It picks the pairs worth comparing and works out a ranking from all your votes. It's useful when you have too many photos to sort manually and want more nuance than simple star ratings.
 
 <p align="center">
   <img src="docs/screenshots/screenshot_1.png" width="45%" alt="Two photos side by side with voting buttons">
@@ -24,13 +24,14 @@ Basically, it's useful any time personal taste matters more than objective metri
 ## How it works
 
 1. You compare two items
-2. The winner's score goes up, the loser's goes down
-3. Unexpected wins count for more (beating a higher-ranked image gives more points)
-4. Repeat until the rankings look right
+2. Kura uses Elo or Glicko-2 (you choose per album) to pick the next pair, usually items with similar ratings
+3. The ranking is calculated from your full vote history with the [Bradley–Terry model](https://en.wikipedia.org/wiki/Bradley%E2%80%93Terry_model), so the order you voted in doesn't matter
+4. Beating a strong item counts for more than beating a weak one
+5. Repeat until the rankings look right
 
 Kura also:
-- Shows you the least-voted items first
-- Balances comparisons between strong and weak items
+- Shows you the least-voted (Elo) or least-certain (Glicko-2) items first
+- Avoids repeating pairs you've already compared
 - Tracks how settled the rankings are with a reliability score
 
 
@@ -45,7 +46,7 @@ Kura also:
 
 ## Why a hen?
 
-"Kura" means "hen" in Polish, which is where the logo comes from. I generated 213 versions of it with AI and ranked them with the same Elo system Kura uses. This one came out on top.
+"Kura" means "hen" in Polish, which is where the logo comes from. I generated 213 versions of it with AI and ranked them with Kura itself. This one came out on top.
 
 
 ## Getting started
