@@ -200,7 +200,7 @@ Fraction of fully observed triangles (all three pairs voted on) that are cyclic 
 
 Ordered by impact relative to effort. "Evidence" points to the section above that supports each one.
 
-### 5.1 Make reliability data-driven: a bootstrap estimate *(high priority; tested)*
+### 5.1 Make reliability data-driven: a bootstrap estimate *(high priority; calibrated by repeat probes, see validation below)*
 
 **Problem:** §3.2. The UI overstates accuracy by up to 15 points under noise, the "votes to 94%" target is too low, and the Elo K switch fires too early.
 
@@ -220,11 +220,55 @@ Ordered by impact relative to effort. "Evidence" points to the section above tha
 | BT high | Dynamic Elo | 1500 | 98.3 | 89.8 | 88.8 |
 | Mood ρ=0.0 | Glicko-2 | 1000 | 98.4 | 87.9 | 83.7* |
 
-Across all noisy and mood rows, the bootstrap estimate is never more than **4.2 points** too high; the current calculator is up to **15.4** too high. With consistent or low-noise voters it is *conservative* (up to 17 points low early on), so it errs on the safe side.
+At n=50, across all noisy and mood rows, the bootstrap estimate is never more than **4.2 points** too high; the current calculator is up to **15.4** too high. With consistent or low-noise voters it is *conservative* (up to 17 points low early on), so it errs on the safe side.
 
 **Cost:** 10–20 BT refits per refresh. That is about 0.1 s at 1,000 items / 10,000 votes and up to about 1 s at 5,000 items / 150,000 votes with a loose tolerance. Run it in a background worker every few dozen votes, never on the vote path (§5.8).
 
-**Rejected alternatives (also tested):** a Glicko φ-based estimate, Φ(|Δμ| / √(φᵢ² + φⱼ²)) averaged over pairs, reads ~88% at 250 votes whatever the noise level, because φ depends on the number of games, not on how consistent they were. A BT standard-error estimate is better, but still 6–9 points high early on under high noise. The bootstrap is the only one of the three that tracks real reliability across all noise levels.
+**Rejected alternatives (also tested):** a Glicko φ-based estimate, Φ(|Δμ| / √(φᵢ² + φⱼ²)) averaged over pairs, reads ~88% at 250 votes whatever the noise level, because φ depends on the number of games, not on how consistent they were. A BT standard-error estimate is better, but still 6–9 points high early on under high noise. Of the three, the bootstrap tracks real reliability best under noise, but see the validation below.
+
+**Validation at 200–1,000 items** ([`tests/validate_reliability_large.py`](../tests/validate_reliability_large.py); production pairing; 6/6/4 seeds; checkpoints at 2–30 votes per item; error = estimate − real reliability of the BT order). Errors were nearly identical at 200, 500 and 1,000 items, so album size is not the issue. The estimator variants below were compared at n=200:
+
+| Estimator | Consistent voter: mean / at 30 votes per item | Noisy (BT): mean / worst over | Mood: mean / worst over |
+|---|---|---|---|
+| Current UI calculator (vs displayed order) | −0.5 / +3.8 | +7.6 / **+17.6** | +13.6 / **+17.9** |
+| Parametric bootstrap, prior 1 (proposed above) | −11.7 / **−7.9** (Glicko −13.5) | −3.1 / +3.1 | +2.8 / +4.1 |
+| Parametric bootstrap, prior 0.3 | −3.2 / −2.6 | +3.3 / +12.3 | +8.8 / +11.6 |
+| Parametric bootstrap, prior 0.1 | −1.2 / −0.8 | +5.0 / +16.8 | +10.5 / +15.6 |
+| Poisson (vote-resampling) bootstrap, prior 1 | −4.5 / −3.1 | +2.3 / +12.9 | +7.9 / +11.8 |
+| Prior chosen per album by held-out likelihood | −3.3 / −0.7 | +1.4 / +13.2 | +6.1 / +11.5 |
+
+What this means:
+- **The n=50 conclusion holds for safety but not for usefulness.** Prior 1 stays safe at every size (never more than 4.9 points too high). But for a consistent voter on a Glicko album it levels off around 85% while the real figure is 98%, so a well-sorted album would never reach a 94% target.
+- **No variant is both safe and accurate.** Each weaker prior or alternative resampling that fixes the consistent case reads 11–17 points too high under noise. Cross-validating the prior per album also fails: under high noise it still chose a weak prior about half the time.
+- **Why:** with most pairs voted on once, a consistent voter's history and a noisy voter's history look alike locally. The prior strength amounts to an assumption about voter noise, and the vote history alone cannot pin that down reliably.
+- **The estimate is about the BT order.** Measured against the current Elo order it reads up to 16 points too high early on (Elo's order is much worse than BT's at first: 54% vs 69% at 2 votes per item). So 5.1 must ship together with 5.2, not before it.
+
+**Calibrating the prior with repeat probes** ([`tests/simulate_probe_calibration.py`](../tests/simulate_probe_calibration.py); n=200; 6 seeds; both rating systems; each run repeated without probes to measure their cost):
+
+1. Every 20th vote re-asks a pair from the last n votes. Those pairs are close in rating, which is where voters are inconsistent. The answer counts as a normal vote.
+2. For each candidate prior (1, 0.3, 0.1, 0.03), the BT fit predicts how often the probed pairs should repeat their first answer: the mean of p² + (1 − p)².
+3. Use the **strongest** prior whose prediction reaches the one-sided 95% lower confidence bound (Wilson) of the observed repeat rate. Sampling noise from few probes therefore pushes towards caution. Below 30 probes, use prior 1.
+4. Run the parametric bootstrap with that prior. Nothing here is fitted to the simulated voters.
+
+| Voters | Fixed prior 1, no probes: mean / worst over / at 30 votes per item | Probe-calibrated: mean / worst over / at 30 votes per item | Accuracy change caused by the probes |
+|---|---|---|---|
+| Consistent | −11.7 / −2.3 / −7.9 | −3.5 / +0.1 / **−0.2** | −0.9 mean, −4.2 worst (at 5 votes per item) |
+| Noisy (BT spreads 3.0 / 1.5 / 1.0 / 0.75) | −2.6 / +3.1 / −0.9 | −1.7 / +3.7 / −0.6 | −0.4 mean, −1.6 worst |
+| Mood (genuine cycles) | +2.8 / +4.1 / +3.4 | +4.0 / **+6.4** / +5.5 | −0.2 mean |
+
+- **The consistent-voter problem is solved** once about 30 probes exist (≈ 3 votes per item at 5%): a well-sorted Glicko album now reads 97.3–97.7% against 97.5–97.8% real, instead of 84–85%.
+- **Safety is kept under noise**, including at a noise level (spread 1.0) used in no earlier experiment: never more than 3.7 points high.
+- **The mood voter reads up to 6.4 points high.** Its pairs are won either always or 2 times in 3, which BT cannot represent, so late in the run the calibration picks a weak prior. That is worse than the fixed prior (+4.1) but far better than today's calculator (+13.6 mean, +17.9 worst).
+- **Probes cost little accuracy:** about half a point on average. The largest loss (−4.2) is for consistent voters at 5 votes per item, where repeats carry no information.
+- **One choice was made after seeing results:** the first run also offered prior 3.0. It added no safety (worst +3.0 vs +3.1) but made noisy albums read up to 8 points low, so it was dropped. The held-out spread-1.0 voter was kept in the re-run to check this did not overfit.
+
+**Revised recommendation:**
+1. Ship 5.2 (BT ranking) first.
+2. Add repeat probes (5.5) at 1 in 20 votes, drawn from recent pairs.
+3. Show the probe-calibrated bootstrap as the reliability figure. Use prior 1 until 30 probes exist, and keep `min(vote-count curve, estimate)` as a guard.
+4. Do not promise "94% = done" to voters whose measured repeat rate is low. Show the measured consistency instead (§5.5).
+
+**Not yet tested:** real users may *remember* a recent pair and repeat their answer from memory. That would inflate the measured consistency, and with it the estimate. Drawing probes from older pairs or spacing them out may help, at the cost of less informative (more distant) pairs. Check this with real usage data before trusting the calibrated figure fully.
 
 Related changes:
 - **Drop the mean-φ blend** (§3.2). It moves the estimate the wrong way under noise. The effect is small, but it carries no information about voter consistency.
@@ -261,7 +305,7 @@ Under noise the gain is small (+0–0.6 points), so present this as robustness a
 
 **Status:** the inputs (BT variances, bootstrap orders) are computed and validated in §5.1. The tiering rule itself and its effect on perceived churn are untested.
 
-### 5.5 Consistency probes: a small share of deliberate repeats *(medium priority; partly tested)*
+### 5.5 Consistency probes: a small share of deliberate repeats *(high priority: 5.1 depends on it; partly tested)*
 
 **Problem:** the app cannot tell a careless voter from a careful one, or noise cycles from real ones (§4.3).
 
@@ -270,7 +314,7 @@ Under noise the gain is small (+0–0.6 points), so present this as robustness a
 - **Separate noise cycles from real ones:** cycle edges confirmed on repeat are real; edges that flip were noise.
 - Feed the BT fit, which uses repeated pairs naturally.
 
-**Evidence:** §4.3 shows the probe separates the two cleanly (100% vs 60–70% confirmation). §3.5 shows that giving up some rematch avoidance costs ≤ 1–2 points under noise. The end-to-end effect of a 5% probe schedule was not simulated.
+**Evidence:** §4.3 shows the probe separates the two cleanly (100% vs 60–70% confirmation). A 5% schedule of recent-pair probes costs about half a point of accuracy on average, and its repeat rate is enough to calibrate the reliability estimate (§5.1, "Calibrating the prior with repeat probes"). Preferring cycle-closing pairs was not simulated.
 
 ### 5.6 Let users say "too close to call" *(low priority; untested)*
 
@@ -330,7 +374,7 @@ Cost per countermeasure:
 - **Keeping pairing ratings in sync without a replay** *(untested)*: once BT drives the displayed ranking, set each item's Elo/Glicko rating from its BT score instead of replaying. Both systems use the same logistic scale, so rating = 1200 + 173.72 × β. Glicko φ could be taken from the BT variance in the same way (capped at 350). This turns every deletion into the "proposed" column above, but its effect on pairing has not been simulated.
 - **The decaying-K rule (§5.3) still needs a replay** if Elo stays the displayed ranking; the cost is the same as the current Elo replay (middle column). Bootstrap and tiers only need to be marked stale and recomputed in the background.
 
-**Caveat:** in the large synthetic albums the bootstrap estimate read 2–9 points *below* the real value (e.g. 75.7 vs 84.0 at 5,000 items / 150,000 votes). That is safe, but too pessimistic to use as a stopping target. Its calibration was validated only at n=50 (§5.1), so check it with the simulation at n = 200–1,000 before relying on it.
+**Caveat:** the large synthetic albums used for timing showed the bootstrap reading 2–9 points low. The validation in §5.1 confirms that the prior-1 bootstrap is pessimistic for consistent voters at every album size, and that no fixed-prior variant is both safe and accurate without a voter-consistency measurement.
 
 ---
 
@@ -344,7 +388,7 @@ Cost per countermeasure:
 
 ## 7. Limitations
 
-- A single album size (n=50) and 8 seeds. The UI overstatement should not depend much on size, but the votes-to-threshold numbers will scale differently. Re-run at n = 20 / 200 before using absolute numbers elsewhere.
+- The main experiments use n=50 and 8 seeds. The reliability-estimate validation (§5.1) repeats the key comparisons at n = 200 / 500 / 1,000, with nearly identical errors at all three sizes. Votes-to-threshold numbers (§3.1) have not been re-measured at larger sizes.
 - Item quality is normally distributed. Real albums with clear tiers (a few favourites, many fillers) would converge faster on the tiers and slower within them.
 - Simulated voters are stationary. Changing taste over time, fatigue, and position bias (left vs right) are not modelled, and they would add their own noise.
 - Voter noise levels are chosen to span a range. They are not measured from real users; §5.5 would provide that measurement.
@@ -356,4 +400,6 @@ Cost per countermeasure:
 python tests/simulate_noisy_voters.py   # prints every table, writes the three PNGs into docs/
 python tests/benchmark_fix_costs.py     # cost of the countermeasures at 200–5,000 items (§5.8)
 python tests/benchmark_delete_cost.py   # deleting an item: full replay vs BT re-fit (§5.8)
+python tests/validate_reliability_large.py 200 500 1000   # reliability estimators at larger sizes (§5.1); n=200 alone takes ~10 min on 8 cores
+python tests/simulate_probe_calibration.py 200 --grid 1,0.3,0.1,0.03   # repeat-probe calibration (§5.1)
 ```
