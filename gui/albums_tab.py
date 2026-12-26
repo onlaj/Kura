@@ -10,11 +10,13 @@ import math
 
 from core.media_workers import AlbumExportWorker, AlbumImportWorker
 from db.database import get_database_path
+from gui.album_folders_dialog import AlbumFoldersDialog
 
 
 class AlbumsTab(QWidget):
     album_changed = pyqtSignal(int, str)  # Emits (album_id, album_name)
-    check_missing_requested = pyqtSignal()  # User asked to check for missing files
+    check_missing_requested = pyqtSignal()  # User asked to check for missing and new files
+    sync_requested = pyqtSignal(int)  # Synced folders of album_id were changed
 
     def __init__(self, db, reliability_service):
         super().__init__()
@@ -76,15 +78,19 @@ class AlbumsTab(QWidget):
         self.btn_delete = QPushButton("Delete Album")
         self.btn_export = QPushButton("Export Album")
         self.btn_import = QPushButton("Import Album")
-        self.btn_check_missing = QPushButton("Check for Missing Files…")
+        self.btn_check_missing = QPushButton("Check for Missing and New Files…")
+        self.btn_folders = QPushButton("Synced Folders…")
 
         button_layout_top.addWidget(self.btn_create)
         button_layout_top.addWidget(self.btn_rename)
         button_layout_top.addWidget(self.btn_delete)
+        button_layout_bottom.addWidget(self.btn_folders)
+        self.btn_folders.setToolTip("Choose folders to check for new files for the selected album")
         button_layout_bottom.addWidget(self.btn_check_missing)
         self.btn_check_missing.setToolTip(
             "Check all albums for media whose files no longer exist on disk, "
-            "then choose whether to remove their records, locate the moved files, or ignore them"
+            "then choose whether to remove their records, locate the moved files, or ignore them.\n"
+            "Also looks for new files in synced folders."
         )
         button_layout_bottom.addWidget(self.btn_export)
         button_layout_bottom.addWidget(self.btn_import)
@@ -102,6 +108,7 @@ class AlbumsTab(QWidget):
         self.btn_export.clicked.connect(self.export_album)
         self.btn_import.clicked.connect(self.import_album)
         self.btn_check_missing.clicked.connect(self.check_missing_requested.emit)
+        self.btn_folders.clicked.connect(self.manage_folders)
         self.album_table.selectionModel().selectionChanged.connect(self.on_selection_changed)
         self.items_per_page.currentTextChanged.connect(self.change_items_per_page)
         self.first_page_btn.clicked.connect(self.go_to_first_page)
@@ -287,6 +294,18 @@ class AlbumsTab(QWidget):
                     self.album_changed.emit(album_id, name)
             else:
                 QMessageBox.warning(self, "Error", "Album name already exists")
+
+    def manage_folders(self):
+        """Edit the folders the selected album is kept in sync with."""
+        selected = self.album_table.selectedItems()
+        if not selected:
+            return
+        name_item = self.album_table.item(selected[0].row(), 0)
+        album_id = name_item.data(Qt.ItemDataRole.UserRole)
+        dialog = AlbumFoldersDialog(self.db, album_id, name_item.text(), self)
+        dialog.exec()
+        if dialog.check_requested:
+            self.sync_requested.emit(album_id)
 
     def delete_album(self):
         """Delete the selected album. If it's the default album, create a new one."""

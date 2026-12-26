@@ -4,11 +4,13 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
                              QProgressDialog)
 from PyQt6.QtCore import Qt
 from db.database import get_database_path
+from core.folder_sync import list_media_files
 from core.media_workers import MediaAddWorker
 
 class LoadTab(QWidget):
-    def __init__(self, media_handler, album_id_getter, on_files_added=None):
+    def __init__(self, media_handler, album_id_getter, db, on_files_added=None):
         super().__init__()
+        self.db = db
         self.media_handler = media_handler
         self.album_id_getter = album_id_getter  # Function to get current album_id
         self.on_files_added = on_files_added
@@ -60,6 +62,20 @@ class LoadTab(QWidget):
         self.videos_checkbox.setChecked(True)
         options_layout.addRow(self.videos_checkbox)
 
+        # Sync checkboxes
+        self.sync_checkbox = QCheckBox("Keep this album in sync with the folder")
+        self.sync_checkbox.setToolTip(
+            "Look for new files in the folder when you first open the album after starting Kura.\n"
+            "Manage synced folders in the Albums tab."
+        )
+        options_layout.addRow(self.sync_checkbox)
+
+        self.auto_add_checkbox = QCheckBox("Add new files without review")
+        self.auto_add_checkbox.setToolTip("Otherwise you choose which new files to add each time")
+        self.auto_add_checkbox.setEnabled(False)
+        self.sync_checkbox.toggled.connect(self.auto_add_checkbox.setEnabled)
+        options_layout.addRow(self.auto_add_checkbox)
+
         options_group.setLayout(options_layout)
         layout.addWidget(options_group)
 
@@ -88,32 +104,29 @@ class LoadTab(QWidget):
                 else:
                     self.log_text.append(f"Skipped (unsupported type): {file_path}")
             elif file_path.is_dir():
-                extensions = self._get_selected_extensions()
-                media_files = self._collect_media_files_from_folder(str(file_path), extensions)
-                all_files.extend(media_files)
+                all_files.extend(self._load_folder(str(file_path)))
 
         self.process_files(all_files)
 
-    # Helper methods extracted from add_folder
-    def _get_selected_extensions(self):
-        extensions = []
-        if self.images_checkbox.isChecked():
-            extensions.extend(['.jpg', '.jpeg', '.png', '.webp'])
-        if self.gifs_checkbox.isChecked():
-            extensions.append('.gif')
-        if self.videos_checkbox.isChecked():
-            extensions.extend(['.mp4', '.m4v', '.wmv', '.avi', '.mov', '.mkv', '.webm'])
-        return extensions
+    def _get_selected_types(self):
+        checkboxes = {
+            'image': self.images_checkbox,
+            'gif': self.gifs_checkbox,
+            'video': self.videos_checkbox,
+        }
+        return [media_type for media_type, box in checkboxes.items() if box.isChecked()]
 
-    def _collect_media_files_from_folder(self, folder, extensions):
-        media_files = []
-        if self.recursive_checkbox.isChecked():
-            for ext in extensions:
-                media_files.extend(Path(folder).glob(f"**/*{ext}"))
-        else:
-            for ext in extensions:
-                media_files.extend(Path(folder).glob(f"*{ext}"))
-        return media_files
+    def _load_folder(self, folder):
+        """List a folder's media files, and keep the album in sync with it if chosen."""
+        media_types = self._get_selected_types()
+        recursive = self.recursive_checkbox.isChecked()
+        if self.sync_checkbox.isChecked() and media_types:
+            self.db.save_album_folder(
+                self.album_id_getter(), folder, recursive, media_types,
+                self.auto_add_checkbox.isChecked()
+            )
+            self.log_text.append(f"Album is now synced with: {folder}")
+        return list_media_files(folder, media_types, recursive) or []
 
     def add_files(self):
         """Handle adding individual files."""
@@ -134,11 +147,8 @@ class LoadTab(QWidget):
             self,
             "Select folder containing media files"
         )
-        media_files = None
         if folder:
-            extensions = self._get_selected_extensions()
-            media_files = self._collect_media_files_from_folder(folder, extensions)
-            self.process_files(media_files)
+            self.process_files(self._load_folder(folder))
 
     def process_files(self, files):
         """Process the selected files and add them to the database using background thread."""

@@ -23,6 +23,7 @@ class MainWindow(QMainWindow):
         self.tab_ranking = None
         self.tab_history = None
         self.tab_change_callback = None
+        self._notice_connected = False
 
         self.media_handler = media_handler
 
@@ -42,6 +43,16 @@ class MainWindow(QMainWindow):
 
         # Connect tab changed signal
         self.tab_widget.currentChanged.connect(self._handle_tab_change)
+
+    def show_notice(self, text: str):
+        """Show a message at the bottom of the window for a few seconds."""
+        bar = self.statusBar()
+        if not self._notice_connected:
+            # An empty bar would keep taking up space
+            bar.messageChanged.connect(lambda message: bar.setVisible(bool(message)))
+            self._notice_connected = True
+        bar.show()
+        bar.showMessage(text, 8000)
 
     def current_tab_name(self) -> str:
         index = self.tab_widget.currentIndex()

@@ -7,12 +7,14 @@ from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QMessageBox, QProgressDialog
 
 from core.media_handler import MediaHandler
+from core.folder_sync import needs_review, still_new
 from core.media_workers import MissingFilesScanWorker
 from core.reliability_worker import ReliabilityService
 from db.database import Database
 from gui.history_tab import HistoryTab
 from gui.main_window import MainWindow
 from gui.missing_files_dialog import MissingFilesDialog
+from gui.new_files_dialog import NewFilesAdd, NewFilesDialog
 from gui.ranking_tab import RankingTab
 from gui.load_tab import LoadTab
 from gui.voting_tab import VotingTab
@@ -99,6 +101,10 @@ class Application:
             lambda: self.check_missing_files(album_id=None, manual=True)
         )
 
+        self.albums_tab.sync_requested.connect(
+            lambda album_id: self.check_missing_files(album_id=album_id, rescan=True)
+        )
+
         self.ranking_tab = RankingTab(
             self.get_rankings,
             self.media_handler,
@@ -130,6 +136,7 @@ class Application:
         self.upload_tab = LoadTab(
             self.media_handler,
             lambda: self.active_album_id,
+            self.db,
             on_files_added=self.on_media_changed,
         )
 
@@ -158,26 +165,29 @@ class Application:
         self.history_tab.set_active_album(album_id)
         self.check_missing_files(album_id=album_id)
 
-    def check_missing_files(self, album_id: int = None, manual: bool = False):
+    def check_missing_files(self, album_id: int = None, manual: bool = False, rescan: bool = False):
         """
-        Start a background check for media records whose files are missing on disk.
+        Start a background check for media records whose files are missing on disk,
+        and for new files in synced folders.
 
         Args:
             album_id: Album to check, or None to check all albums
             manual: True when triggered by the user (always rescans and reports
                     even when nothing is missing); automatic scans run once per
-                    album per session and stay silent unless files are missing
+                    album per session and stay silent unless files are missing or new
+            rescan: Run an automatic scan even if the album was already scanned
         """
         if not manual:
-            if album_id in self._scanned_album_ids:
+            if album_id in self._scanned_album_ids and not rescan:
                 return
             self._scanned_album_ids.add(album_id)
 
         rows = self.db.get_media_paths_for_scan(album_id)
-        if not rows:
+        sync_jobs = self.db.get_folder_sync_jobs(album_id)
+        if not rows and not sync_jobs:
             if manual:
                 QMessageBox.information(
-                    self.main_window, "Missing Files Check", "There are no media files to check."
+                    self.main_window, "File Check", "There are no media files to check."
                 )
             return
 
@@ -191,12 +201,12 @@ class Application:
             self._scan_progress = None
             self._scan_progress_worker = None
 
-        worker = MissingFilesScanWorker(rows)
+        worker = MissingFilesScanWorker(rows, sync_jobs)
         self._scan_workers.append(worker)
 
         if manual:
             self._scan_progress = QProgressDialog(
-                "Checking files on disk...", "Cancel", 0, len(rows), self.main_window
+                "Checking files on disk...", "Cancel", 0, len(rows) + len(sync_jobs), self.main_window
             )
             self._scan_progress_worker = worker
             self._scan_progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -214,30 +224,78 @@ class Application:
             self._scan_progress.setValue(current)
 
     def _on_missing_scan_finished(self, missing: list, worker, manual: bool):
-        """Show the review dialog when the background scan found missing files."""
+        """Let the user review the new and missing files a background scan found."""
         if worker in self._scan_workers:
             self._scan_workers.remove(worker)
         worker.wait()  # run() has returned; ensure the thread is fully down
 
+        # Closing the progress dialog below also emits its canceled signal
+        cancelled = worker.was_cancelled()
         if self._scan_progress is not None and self._scan_progress_worker is worker:
             self._scan_progress.close()
             self._scan_progress = None
             self._scan_progress_worker = None
 
         # A cancelled scan has a partial, stale result; discard it silently
-        if worker.was_cancelled():
+        if cancelled:
             return
 
-        if not missing:
-            if manual:
-                QMessageBox.information(
-                    self.main_window, "Missing Files Check", "All files are present on disk."
+        scan = worker.folder_scan
+        # Look again next time these albums are opened
+        self._scanned_album_ids.difference_update(scan.unsettled)
+
+        new_files = still_new(self.db, scan.new_files)
+        to_review = [f for f in new_files if needs_review(f)]
+        to_add = [f for f in new_files if not needs_review(f)]
+
+        def review(added=0):
+            if added:
+                self.on_media_changed()
+                self.main_window.show_notice(
+                    f"{added} new file{'s' if added != 1 else ''} added from synced folders"
                 )
-            return
+            self._review_scan(missing, to_review, scan, manual, added)
 
-        dialog = MissingFilesDialog(self.db, missing, parent=self.main_window)
-        dialog.files_changed.connect(self.on_media_changed)
-        dialog.exec()
+        if to_add:
+            NewFilesAdd(self.main_window, self.db, self.media_handler, to_add, review)
+        else:
+            review()
+
+    def _review_scan(self, missing: list, new_files: list, scan, manual: bool, added: int):
+        """Show the review dialogs, or what a manual check found if there is nothing to review."""
+        # New files first: relinking them can account for missing ones
+        if new_files:
+            dialog = NewFilesDialog(self.db, self.media_handler, new_files, parent=self.main_window)
+            dialog.files_changed.connect(self.on_media_changed)
+            dialog.exec()
+            relinked = {
+                f['match']['id'] for f in new_files
+                if f['match'] and self.db.get_media_path(f['match']['id']) == f['path']
+            }
+            missing = [m for m in missing if m['id'] not in relinked]
+
+        if missing:
+            dialog = MissingFilesDialog(self.db, missing, parent=self.main_window)
+            dialog.files_changed.connect(self.on_media_changed)
+            dialog.exec()
+
+        if not manual:
+            return
+        notes = []
+        if not missing and not new_files:
+            notes.append("All files are present on disk.")
+            if added:
+                notes.append(f"{added} new file{'s' if added != 1 else ''} added from synced folders.")
+        unsettled = sum(scan.unsettled.values())
+        if unsettled:
+            notes.append(
+                f"{unsettled} new file{'s' if unsettled != 1 else ''} skipped, because they are empty or "
+                "changed in the last few seconds and may still be copying. Check again in a moment."
+            )
+        if scan.unreachable:
+            notes.append("These synced folders are not available:\n" + "\n".join(scan.unreachable))
+        if notes:
+            QMessageBox.information(self.main_window, "File Check", "\n\n".join(notes))
 
     def on_media_changed(self):
         """Mark dependent views stale after media was added, removed, or relocated."""

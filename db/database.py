@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import Iterable, List, Tuple, Optional
 
+from core.path_key import is_inside
 from core.reliability_calculator import ReliabilityCalculator
 
 logger = logging.getLogger(__name__)
@@ -195,6 +196,30 @@ class Database:
             )
         """)
 
+        # Folders that are checked for new files
+        self.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS album_folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                album_id INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                recursive INTEGER NOT NULL DEFAULT 1,
+                media_types TEXT NOT NULL DEFAULT 'image,gif,video',
+                auto_add INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (album_id) REFERENCES albums (id),
+                UNIQUE(album_id, path)
+            )
+        """)
+
+        # Files in those folders that the user does not want in the album
+        self.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS ignored_files (
+                album_id INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (album_id, path),
+                FOREIGN KEY (album_id) REFERENCES albums (id)
+            )
+        """)
+
         self.conn.commit()
 
     def _ensure_default_album(self):
@@ -242,6 +267,9 @@ class Database:
 
             # Delete all media in the album
             self.cursor.execute("DELETE FROM media WHERE album_id = ?", (album_id,))
+
+            self.cursor.execute("DELETE FROM album_folders WHERE album_id = ?", (album_id,))
+            self.cursor.execute("DELETE FROM ignored_files WHERE album_id = ?", (album_id,))
 
             # Delete the album
             self.cursor.execute("DELETE FROM albums WHERE id = ?", (album_id,))
@@ -308,6 +336,12 @@ class Database:
                 (normalized_path, media_type, album_id, file_size, modified_time)
             )
 
+            # Adding a file again takes back an earlier decision to leave it out
+            self.cursor.execute(
+                "DELETE FROM ignored_files WHERE album_id = ? AND path = ?",
+                (album_id, normalized_path)
+            )
+
             # Increment total_media for the album
             self.cursor.execute(
                 "UPDATE albums SET total_media = total_media + 1 WHERE id = ?",
@@ -317,6 +351,99 @@ class Database:
             return True
         except sqlite3.IntegrityError:
             return False
+
+    def get_album_folders(self, album_id: int) -> List[dict]:
+        """Get the folders an album is kept in sync with."""
+        self.cursor.execute(
+            """SELECT id, path, recursive, media_types, auto_add FROM album_folders
+            WHERE album_id = ? ORDER BY path""",
+            (album_id,)
+        )
+        return [
+            {
+                'id': folder_id,
+                'path': path,
+                'recursive': bool(recursive),
+                'media_types': [t for t in media_types.split(",") if t],
+                'auto_add': bool(auto_add),
+            }
+            for folder_id, path, recursive, media_types, auto_add in self.cursor.fetchall()
+        ]
+
+    def save_album_folder(self, album_id: int, path: str, recursive: bool,
+                          media_types: Iterable[str], auto_add: bool):
+        """Keep an album in sync with a folder, or change how it is done."""
+        self.cursor.execute(
+            """INSERT INTO album_folders (album_id, path, recursive, media_types, auto_add)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (album_id, path) DO UPDATE SET recursive = excluded.recursive,
+                media_types = excluded.media_types, auto_add = excluded.auto_add""",
+            (album_id, str(Path(path).resolve()), int(recursive), ",".join(media_types), int(auto_add))
+        )
+        self.conn.commit()
+
+    def remove_album_folder(self, folder_id: int):
+        """Stop syncing an album with a folder. The album keeps its media."""
+        self.cursor.execute("DELETE FROM album_folders WHERE id = ?", (folder_id,))
+        self.conn.commit()
+
+    def ignore_files(self, album_id: int, paths: Iterable[str]):
+        """Stop offering files from synced folders for an album."""
+        self._insert_ignored(album_id, paths)
+        self.conn.commit()
+
+    def _insert_ignored(self, album_id: int, paths: Iterable[str]):
+        self.cursor.executemany(
+            "INSERT OR IGNORE INTO ignored_files (album_id, path) VALUES (?, ?)",
+            [(album_id, path) for path in paths]
+        )
+
+    def get_ignored_files(self, album_id: int) -> List[str]:
+        self.cursor.execute("SELECT path FROM ignored_files WHERE album_id = ?", (album_id,))
+        return [row[0] for row in self.cursor.fetchall()]
+
+    def clear_ignored_files(self, album_id: int):
+        """Offer all ignored files of an album again."""
+        self.cursor.execute("DELETE FROM ignored_files WHERE album_id = ?", (album_id,))
+        self.conn.commit()
+
+    def _ignore_removed(self, album_id: int, paths: Iterable[str]):
+        """
+        Keep files removed from an album from coming back with the next sync.
+
+        Files that no longer exist are not ignored, so a later file with the
+        same name is still offered. Does not commit.
+        """
+        paths = [path for path in paths if path]
+        for folder in self.get_album_folders(album_id):
+            inside = [path for path in paths if is_inside(path, folder['path'])]
+            # Checking the folder first avoids a slow check per file on a lost drive
+            if inside and os.path.isdir(folder['path']):
+                self._insert_ignored(album_id, [path for path in inside if os.path.exists(path)])
+
+    def get_folder_sync_jobs(self, album_id: Optional[int] = None) -> List[dict]:
+        """
+        Get what is needed to look for new files, per album with synced folders.
+
+        Args:
+            album_id: Album to check, or None for all albums
+        """
+        self.cursor.execute(
+            """SELECT id, name FROM albums
+            WHERE id IN (SELECT album_id FROM album_folders) AND (? IS NULL OR id = ?)
+            ORDER BY id""",
+            (album_id, album_id)
+        )
+        return [
+            {
+                'album_id': found_id,
+                'album_name': name,
+                'folders': self.get_album_folders(found_id),
+                'media': self.get_media_paths_for_scan(found_id),
+                'ignored': self.get_ignored_files(found_id),
+            }
+            for found_id, name in self.cursor.fetchall()
+        ]
 
     def _recalculate_ratings(self, album_ids: Optional[Iterable[int]] = None):
         """
@@ -500,6 +627,7 @@ class Database:
                 self.conn.rollback()
                 return None
             media_path, album_id = result
+            self._ignore_removed(album_id, [media_path])
 
             # Delete related votes
             self.cursor.execute("""
@@ -719,6 +847,13 @@ class Database:
             )
         return self.cursor.fetchall()
 
+    def get_media_album_names(self) -> dict:
+        """Get the album name of every media item, by media ID."""
+        self.cursor.execute(
+            "SELECT media.id, albums.name FROM media JOIN albums ON albums.id = media.album_id"
+        )
+        return dict(self.cursor.fetchall())
+
     def get_media_path(self, media_id: int) -> Optional[str]:
         """Get the file path for a media item by its ID."""
         self.cursor.execute("SELECT path FROM media WHERE id = ?", (media_id,))
@@ -749,6 +884,7 @@ class Database:
             self.conn.commit()
             return True
         except Exception as e:
+            self.conn.rollback()  # A failed update would keep the database locked
             logger.warning(f"Error updating path: {e}")
             return False
 
@@ -771,7 +907,7 @@ class Database:
 
             placeholders = ",".join(["?"] * len(media_ids))
             self.cursor.execute(
-                f"SELECT id, album_id FROM media WHERE id IN ({placeholders})",
+                f"SELECT id, album_id, path FROM media WHERE id IN ({placeholders})",
                 media_ids
             )
             rows = self.cursor.fetchall()
@@ -780,6 +916,12 @@ class Database:
                 return 0
 
             existing_ids = [row[0] for row in rows]
+            paths_by_album = {}
+            for _, album_id, path in rows:
+                paths_by_album.setdefault(album_id, []).append(path)
+            for album_id, paths in paths_by_album.items():
+                self._ignore_removed(album_id, paths)
+
             existing_placeholders = ",".join(["?"] * len(existing_ids))
 
             self.cursor.execute(
@@ -798,7 +940,7 @@ class Database:
 
             # Decrement album counters by the number of deletions per album
             album_counts = {}
-            for _, album_id in rows:
+            for _, album_id, _ in rows:
                 album_counts[album_id] = album_counts.get(album_id, 0) + 1
             for album_id, count in album_counts.items():
                 self.cursor.execute(

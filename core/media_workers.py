@@ -7,6 +7,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from db.database import Database, get_database_path
 from core.album_io import export_album, import_album
 from core.file_delete import BATCH_ATTEMPTS, delete_file
+from core.folder_sync import FolderScan, scan_folders
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,8 @@ class MediaAddWorker(QThread):
 
 class MissingFilesScanWorker(QThread):
     """
-    Worker thread that checks whether media files still exist on disk.
+    Worker thread that checks whether media files still exist on disk, and then
+    looks for new files in synced folders.
 
     Existence checks run off the main thread because they can block for
     seconds on disconnected network drives or slow external disks.
@@ -88,13 +90,17 @@ class MissingFilesScanWorker(QThread):
     progress = pyqtSignal(int, int)  # current, total
     finished = pyqtSignal(list)  # list of dicts: id, original_path, filename, file_size
 
-    def __init__(self, media_rows):
+    def __init__(self, media_rows, sync_jobs=()):
         """
         Args:
             media_rows: List of (media_id, path, file_size) tuples to check.
+            sync_jobs: Albums to look for new files for, from
+                Database.get_folder_sync_jobs.
         """
         super().__init__()
         self.media_rows = media_rows
+        self.sync_jobs = sync_jobs
+        self.folder_scan = FolderScan()  # complete once finished is emitted
         self._cancelled = False
 
     def cancel(self):
@@ -108,7 +114,7 @@ class MissingFilesScanWorker(QThread):
     def run(self):
         """Check file existence in background thread."""
         missing = []
-        total = len(self.media_rows)
+        total = len(self.media_rows) + len(self.sync_jobs)
         for index, (media_id, path, file_size) in enumerate(self.media_rows):
             if self._cancelled:
                 break
@@ -124,6 +130,15 @@ class MissingFilesScanWorker(QThread):
                     'file_size': file_size
                 })
             self.progress.emit(index + 1, total)
+
+        for index, job in enumerate(self.sync_jobs):
+            if self._cancelled:
+                break
+            try:
+                scan_folders(job, missing, self.folder_scan, self.was_cancelled)
+            except Exception as e:
+                logger.error(f"Error looking for new files: {e}")
+            self.progress.emit(len(self.media_rows) + index + 1, total)
         self.finished.emit(missing)
 
 

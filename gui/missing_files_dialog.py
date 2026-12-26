@@ -1,4 +1,5 @@
 import logging
+from html import escape
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
@@ -36,8 +37,9 @@ class MissingFilesDialog(QDialog):
 
     CHECK_COL = 0
     NAME_COL = 1
-    PATH_COL = 2
-    SIZE_COL = 3
+    ALBUM_COL = 2
+    PATH_COL = 3
+    SIZE_COL = 4
 
     def __init__(self, db, missing_files, parent=None):
         """
@@ -76,10 +78,11 @@ class MissingFilesDialog(QDialog):
 
         # Table of missing files
         self.table = QTableWidget()
-        self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["", "Filename", "Original Path", "Size"])
+        self.table.setColumnCount(5)
+        self.table.setHorizontalHeaderLabels(["", "Filename", "Album", "Original Path", "Size"])
         self.table.horizontalHeader().setSectionResizeMode(self.CHECK_COL, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(self.NAME_COL, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(self.ALBUM_COL, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(self.PATH_COL, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(self.SIZE_COL, QHeaderView.ResizeMode.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
@@ -122,6 +125,7 @@ class MissingFilesDialog(QDialog):
         layout.addLayout(action_layout)
 
     def _populate_table(self, missing_files):
+        album_names = self.db.get_media_album_names()
         self.table.setRowCount(0)
         for media in missing_files:
             row = self.table.rowCount()
@@ -136,6 +140,7 @@ class MissingFilesDialog(QDialog):
             name_item.setData(Qt.ItemDataRole.UserRole, media)
             self.table.setItem(row, self.NAME_COL, name_item)
 
+            self.table.setItem(row, self.ALBUM_COL, QTableWidgetItem(album_names.get(media['id'], "")))
             self.table.setItem(row, self.PATH_COL, QTableWidgetItem(media['original_path']))
             self.table.setItem(row, self.SIZE_COL, QTableWidgetItem(_format_size(media['file_size'])))
 
@@ -143,8 +148,10 @@ class MissingFilesDialog(QDialog):
 
     def _update_info_label(self):
         count = self.table.rowCount()
+        albums = {self.table.item(row, self.ALBUM_COL).text() for row in range(count)}
+        where = f"the album “{escape(albums.pop())}”" if len(albums) == 1 else f"{len(albums)} albums"
         self.info_label.setText(
-            f"<b>{count} media file{'s' if count != 1 else ''} could not be found on disk.</b>"
+            f"<b>{count} media file{'s' if count != 1 else ''} from {where} could not be found on disk.</b>"
         )
 
     def _set_all_checked(self, checked: bool):

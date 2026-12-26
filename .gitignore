@@ -1,4 +1,5 @@
 media_ratings.db
+/__pycache__/
 core/__pycache__/*
 db/__pycache__/*
 gui/__pycache__/*
