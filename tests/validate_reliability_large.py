@@ -63,6 +63,7 @@ MAX_ITERS = 20000  # importers may lower this (weak priors on consistent data co
 
 def bt_fit(I, J, WI, WJ, n, prior, tol, p0=None, max_iters=None):
     p = np.ones(n) if p0 is None else p0.copy()
+    change = np.zeros(n)
     for _ in range(max_iters or MAX_ITERS):
         s = p[I] + p[J]
         num = (np.bincount(I, WI * p[J] / s, n) + np.bincount(J, WJ * p[I] / s, n)
@@ -70,7 +71,11 @@ def bt_fit(I, J, WI, WJ, n, prior, tol, p0=None, max_iters=None):
         den = (np.bincount(I, WJ / s, n) + np.bincount(J, WI / s, n) + prior / (p + 1))
         new = num / den
         new /= math.exp(np.log(new).mean())
-        done = np.max(np.abs(np.log(new) - np.log(p))) < tol
+        previous, change = change, np.log(new) - np.log(p)
+        if change @ previous < 0:  # flipping between two answers; see core/bradley_terry.py
+            change = change / 2
+            new = p * np.exp(change)
+        done = np.max(np.abs(change)) < tol
         p = new
         if done:
             break

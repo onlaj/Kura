@@ -16,6 +16,9 @@ PROBE_RATE = 0.05        # share of served pairs
 PROBE_MIN_GAP = 20       # skip the newest votes, which the voter may still remember
 PROBE_MIN_WINDOW = 50    # look back over max(this, album size) votes
 
+# Change this when the fit changes, so that stored ranking scores are redone.
+BT_FIT_VERSION = "2"
+
 
 def get_database_path():
     """Determine a writable path for the database."""
@@ -836,7 +839,7 @@ class Database:
         IDs are AUTOINCREMENT and votes are never edited in place, so any
         added or deleted vote or item changes a count or a maximum ID.
         """
-        parts = []
+        parts = [f"v{BT_FIT_VERSION}"]
         for table in ("votes", "media"):
             self.cursor.execute(
                 f"SELECT COUNT(*), COALESCE(MAX(id), 0) FROM {table} WHERE album_id = ?", (album_id,)

@@ -100,6 +100,7 @@ def bt_zermelo(I, J, WI, WJ, n, p0=None):
 def bt_newman(I, J, WI, WJ, n, p0=None):
     """Newman (2023, JMLR) iteration: same fixed point, much faster."""
     p = np.ones(n) if p0 is None else p0.copy()
+    change = np.zeros(n)
     for it in range(1, MAX_ITERS + 1):
         s = p[I] + p[J]
         num = (np.bincount(I, WI * p[J] / s, n) + np.bincount(J, WJ * p[I] / s, n)
@@ -108,7 +109,11 @@ def bt_newman(I, J, WI, WJ, n, p0=None):
                + PRIOR / (p + 1))
         new = num / den
         new /= math.exp(np.log(new).mean())
-        if np.max(np.abs(np.log(new) - np.log(p))) < TOL:
+        previous, change = change, np.log(new) - np.log(p)
+        if change @ previous < 0:  # flipping between two answers; see core/bradley_terry.py
+            change = change / 2
+            new = p * np.exp(change)
+        if np.max(np.abs(change)) < TOL:
             return np.log(new), it
         p = new
     return np.log(p), MAX_ITERS

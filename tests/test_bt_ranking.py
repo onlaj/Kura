@@ -178,3 +178,32 @@ class TestDatabaseRanking:
         writer.close()
         assert _ranked(db, album_id) == ids  # caught up once the lock is gone
         assert db.cursor.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+
+class TestSolverSettles:
+    """Many consistent votes used to make the fit flip between two wrong orders."""
+
+    @pytest.mark.parametrize("n", [3, 8, 20])
+    @pytest.mark.parametrize("times", [1, 9, 40])
+    def test_repeated_consistent_round_robin_is_in_order(self, n, times):
+        winners = [i for i in range(n) for _ in range(i) for _ in range(times)]
+        losers = [j for i in range(n) for j in range(i) for _ in range(times)]
+        assert (np.diff(bradley_terry.fit(winners, losers, n)) > 0).all()
+
+    def test_result_does_not_depend_on_the_iteration_limit(self):
+        winners = [i for i in range(8) for _ in range(i) for _ in range(20)]
+        losers = [j for i in range(8) for j in range(i) for _ in range(20)]
+        a = bradley_terry.fit(winners, losers, 8, max_iterations=2000)
+        b = bradley_terry.fit(winners, losers, 8, max_iterations=2001)
+        assert np.allclose(a, b)
+
+
+def test_scores_from_an_older_fit_are_redone(tmp_path, monkeypatch):
+    database = Database(str(tmp_path / "old.db"))
+    try:
+        database.refresh_bt_scores(1)
+        assert not database.refresh_bt_scores(1)
+        monkeypatch.setattr("db.database.BT_FIT_VERSION", "next")
+        assert database.refresh_bt_scores(1)
+    finally:
+        database.close()

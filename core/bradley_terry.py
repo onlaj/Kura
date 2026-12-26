@@ -64,6 +64,7 @@ def fit(winners: Sequence[int], losers: Sequence[int], n: int,
     WI = np.bincount(inverse, weights=w * (winners == i), minlength=len(keys))
     WJ = np.bincount(inverse, weights=w * (winners == j), minlength=len(keys))
 
+    change = np.zeros(n)
     for _ in range(max_iterations):
         s = p[I] + p[J]
         num = (np.bincount(I, WI * p[J] / s, n) + np.bincount(J, WJ * p[I] / s, n)
@@ -72,7 +73,14 @@ def fit(winners: Sequence[int], losers: Sequence[int], n: int,
                + prior / (p + 1.0))
         new = num / den
         new /= math.exp(np.log(new).mean())
-        converged = np.max(np.abs(np.log(new) - np.log(p))) < tol
+        previous, change = change, np.log(new) - np.log(p)
+        if change @ previous < 0:
+            # The step reversed direction. All items are updated at once, so
+            # many consistent votes can make the iteration flip between two
+            # wrong answers forever; meeting halfway makes it settle.
+            change = change / 2
+            new = p * np.exp(change)
+        converged = np.max(np.abs(change)) < tol
         p = new
         if converged:
             break
