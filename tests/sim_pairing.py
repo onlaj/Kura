@@ -11,24 +11,29 @@ that the app actually uses:
 
   Opponent
     - Previous-pair items and the primary are excluded.
-    - For avoid_rematches in (True, False):
-          for max_diff in (100, 200, unlimited):
-              nearest rating within max_diff (tie-break as above)
-      i.e. the search widens the rating window *before* accepting a rematch.
+    - Someone new: for max_diff in (100, 200, unlimited), the nearest rating
+      within max_diff (tie-break as above).
+    - If the primary has nobody new to meet, Glicko albums switch to the
+      least-voted primary. If that one has nobody new either, the nearest
+      rating among opponents met at most MAX_EXTRA_MEETINGS times more often
+      than the least-met one.
 """
 from __future__ import annotations
 
 import random
-from typing import Callable, Optional, Sequence, Set, Tuple, TypeVar
+from collections import Counter
+from typing import Callable, Optional, Sequence, Tuple, TypeVar
+
+from db.database import MAX_EXTRA_MEETINGS
 
 T = TypeVar("T")
 
 
 class PairingState:
-    """Per-simulation pairing memory: compared edges and the previous pair."""
+    """Per-simulation pairing memory: meetings per pair and the previous pair."""
 
     def __init__(self):
-        self.seen: Set[Tuple[int, int]] = set()
+        self.met: Counter = Counter()
         self.last: Tuple[int, ...] = ()
 
     @staticmethod
@@ -36,7 +41,7 @@ class PairingState:
         return (min(a.id, b.id), max(a.id, b.id))
 
     def record(self, a, b) -> None:
-        self.seen.add(self.edge(a, b))
+        self.met[self.edge(a, b)] += 1
         self.last = (a.id, b.id)
 
 
@@ -51,7 +56,7 @@ def pick_production_pair(
 
     Args:
         medias: all items in the album
-        state: pairing memory (seen edges, previous pair)
+        state: pairing memory (meetings per pair, previous pair)
         rating: rating used for the nearby window (Elo rating or Glicko mu)
         phi: Glicko RD accessor; pass None for Elo albums
     """
@@ -64,24 +69,24 @@ def pick_production_pair(
     pool = [m for m in medias if m.id not in state.last] or list(medias)
     a = min(pool, key=tiebreak)
 
-    others = [m for m in medias if m is not a and m.id not in state.last]
-    if not others:
-        others = [m for m in medias if m is not a]
+    def opponents(first):
+        return ([m for m in medias if m is not first and m.id not in state.last]
+                or [m for m in medias if m is not first])
 
-    a_rating = rating(a)
-    b = None
-    for avoid_rematches in (True, False):
-        for max_diff in (100, 200, None):
-            candidates = others
-            if max_diff is not None:
-                candidates = [m for m in candidates if abs(rating(m) - a_rating) <= max_diff]
-            if avoid_rematches:
-                candidates = [m for m in candidates if state.edge(a, m) not in state.seen]
-            if candidates:
-                b = min(candidates, key=lambda m: (abs(rating(m) - a_rating),) + tiebreak(m))
-                break
-        if b is not None:
-            break
+    def new_opponent(first):
+        new = [m for m in opponents(first) if not state.met[state.edge(first, m)]]
+        # The nearest within a window is the nearest overall, so no windows here
+        return min(new, key=lambda m: (abs(rating(m) - rating(first)),) + tiebreak(m)) if new else None
+
+    b = new_opponent(a)
+    if b is None and phi is not None:
+        a = min(pool, key=lambda m: (m.vote_count, random.random()))
+        b = new_opponent(a)
+    if b is None:
+        others = opponents(a)
+        limit = min(state.met[state.edge(a, m)] for m in others) + MAX_EXTRA_MEETINGS
+        b = min((m for m in others if state.met[state.edge(a, m)] <= limit),
+                key=lambda m: (abs(rating(m) - rating(a)), random.random()))
 
     state.record(a, b)
     return a, b

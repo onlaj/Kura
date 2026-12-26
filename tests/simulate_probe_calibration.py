@@ -114,7 +114,7 @@ def run(args):
             key = rng.choice(candidates)
             i, j = key // n, key % n
             a, b = by_id[i], by_id[j]
-            state.last = (i, j)
+            state.record(by_id[i], by_id[j])
         elif is_glicko:
             a, b = pick_production_pair(items, state, rating=lambda m: m.mu, phi=lambda m: m.phi)
         else:

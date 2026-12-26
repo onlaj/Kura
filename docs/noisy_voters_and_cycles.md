@@ -239,6 +239,8 @@ At n=50, across all noisy and mood rows, the bootstrap estimate is never more th
 | Poisson (vote-resampling) bootstrap, prior 1 | −4.5 / −3.1 | +2.3 / +12.9 | +7.9 / +11.8 |
 | Prior chosen per album by held-out likelihood | −3.3 / −0.7 | +1.4 / +13.2 | +6.1 / +11.5 |
 
+**Re-run at n=200 after the fixes in §5.2 and §5.9:** no fixed-prior or cross-validated variant became both safe and accurate (weaker priors still read 12–19 points high under noise, prior 1 still 10 points low on average for consistent voters). One finding below changed: with prior 1, a consistent voter's album no longer levels off around 85%. It was 2.4 points low at 30 votes per item instead of 7.9. The plateau came mostly from Glicko-2 pairing getting stuck. The table above is the original run.
+
 What this means:
 - **The n=50 conclusion holds for safety but not for usefulness.** Prior 1 stays safe at every size (never more than 4.9 points too high). But for a consistent voter on a Glicko album it levels off around 85% while the real figure is 98%, so a well-sorted album would never reach a 94% target.
 - **No variant is both safe and accurate.** Each weaker prior or alternative resampling that fixes the consistent case reads 11–17 points too high under noise. Cross-validating the prior per album also fails: under high noise it still chose a weak prior about half the time.
@@ -254,14 +256,16 @@ What this means:
 
 | Voters | Fixed prior 1, no probes: mean / worst over / at 30 votes per item | Probe-calibrated: mean / worst over / at 30 votes per item | Accuracy change caused by the probes |
 |---|---|---|---|
-| Consistent | −11.7 / −2.3 / −7.9 | −3.4 / +0.1 / **−0.3** | −1.0 mean, −4.7 worst (at 5 votes per item) |
-| Noisy (BT spreads 3.0 / 1.5 / 1.0 / 0.75) | −2.6 / +3.1 / −0.9 | −1.8 / +2.6 / −0.7 | 0.0 mean, −1.2 worst |
-| Mood (genuine cycles) | +2.8 / +4.1 / +3.4 | +4.6 / **+6.7** / +5.5 | −0.5 mean, −1.6 worst |
+| Consistent | −10.1 / −2.3 / −2.4 | −3.0 / +0.5 / **−0.4** | +0.4 mean, −1.5 worst |
+| Noisy (BT spreads 3.0 / 1.5 / 1.0 / 0.75) | −2.6 / +3.7 / −0.6 | −1.7 / +3.8 / −0.5 | −0.3 mean, −1.8 worst |
+| Mood (genuine cycles) | +2.8 / +3.9 / +3.2 | +4.3 / **+8.1** / +5.3 | +0.1 mean, −1.7 worst |
 
-- **The consistent-voter problem is solved** once about 30 probes exist (≈ 3 votes per item at 5%): a well-sorted Glicko album now reads 97.1–97.6% against 97.6–97.8% real, instead of 84–85%.
-- **Safety is kept under noise**, including at a noise level (spread 1.0) used in no earlier experiment: never more than 2.6 points high.
-- **The mood voter reads up to 6.7 points high.** Its pairs are won either always or 2 times in 3, which BT cannot represent, so late in the run the calibration picks a weak prior. That is worse than the fixed prior (+4.1) but far better than today's calculator (+13.6 mean, +17.9 worst).
-- **Probes cost little accuracy:** nothing measurable for noisy voters, about 1 point on average for consistent ones. The largest loss (−4.7) is for consistent voters at 5 votes per item, where repeats carry no information.
+This table was re-measured after the solver and pairing fixes described in §5.2 and §5.9.
+
+- **The consistent-voter problem is solved** once about 30 probes exist (≈ 3 votes per item at 5%): a well-sorted Glicko album now reads 98.9–99.6% against 99.3–100% real at 10–30 votes per item. With the fixed prior 1 it reads 84–92% at 10–20.
+- **Safety is kept under noise**, including at a noise level (spread 1.0) used in no earlier experiment: never more than 3.8 points high.
+- **The mood voter reads up to 8.1 points high.** Its pairs are won either always or 2 times in 3, which BT cannot represent, so late in the run the calibration picks a weak prior. That is worse than the fixed prior (+3.9) but far better than today's calculator (+13.6 mean, +17.9 worst).
+- **Probes cost little accuracy:** under half a point on average for every kind of voter, and 1.8 points at worst.
 - **The first version of this test** used a simpler rule: exactly every 20th vote, with no 20-vote gap, and pairs could be probed repeatedly. The results were similar (worst over: noisy +3.7, mood +6.4), so the estimate does not depend on these details.
 - **One choice was made after seeing results:** the first run also offered prior 3.0. It added no safety (worst +3.0 vs +3.1) but made noisy albums read up to 8 points low, so it was dropped. The held-out spread-1.0 voter was kept in the re-run to check this did not overfit.
 
@@ -277,19 +281,18 @@ What this means:
 
 | Voters | n = 20 | n = 50 | n = 200 | Highest 95th percentile |
 |---|---|---|---|---|
-| Consistent | −20.2 to +1.6 | −16.3 to −1.7 | −10.8 to −0.8 | +7.0 (n=20, 30 votes per item) |
-| Low noise (BT 3.0) | −16.1 to −2.0 | −12.0 to −1.4 | −9.5 to −1.5 | +1.4 |
-| Noisy (BT 1.5 / 1.0 / 0.75) | −4.8 to −0.7 | −1.3 to +0.2 | −1.1 to +0.4 | +8.2 (2 votes per item); ≤ +5.4 from 12 votes per item |
-| Mood (genuine cycles) | −1.2 to +4.2 | +0.5 to +3.1 | +2.2 to +6.3 | **+11.6** (n=200) |
+| Consistent | −20.5 to −1.2 | −16.0 to −1.2 | −10.8 to −1.1 | −0.8 |
+| Low noise (BT 3.0) | −15.8 to −1.9 | −12.5 to −0.7 | −7.8 to −2.2 | +0.5 |
+| Noisy (BT 1.5 / 1.0 / 0.75) | −6.1 to −0.3 | −1.5 to −0.2 | −0.1 to +0.5 | +8.6 (2 votes per item); ≤ +4.8 from 12 votes per item |
+| Mood (genuine cycles) | −1.7 to +3.6 | +0.5 to +3.7 | +2.7 to +5.1 | **+10.3** (n=20, 6 votes per item) |
 
-- **It is pessimistic early on for consistent voters.** At 4 votes per item it reads 9–17 points low. It cannot tell a consistent voter from a lucky one until some repeats exist.
-- **It still reads high for voters with genuine cycles**, on average by up to 6 points.
-- **10 repeats are enough to start calibrating, not 30.** At 5% probes, 30 repeats take about 600 votes whatever the album size, so small albums stayed uncalibrated for most of their life. Starting at 10 made consistent voters read up to 6 points less pessimistic at n=50, and changed noisy voters by less than half a point. The one worse case was the mood voter at n=200 and 2 votes per item (95th percentile +8.5 instead of +3.5). The confidence bound already handles small counts.
+- **It is pessimistic early on for consistent voters.** At 4 votes per item it reads 8–18 points low. It cannot tell a consistent voter from a lucky one until some repeats exist.
+- **It still reads high for voters with genuine cycles**, on average by up to 5 points.
+- **10 repeats are enough to start calibrating, not 30.** At 5% probes, 30 repeats take about 600 votes whatever the album size, so small albums stayed uncalibrated for most of their life. Starting at 10 made consistent voters read up to 6 points less pessimistic at n=50, and changed noisy voters by less than half a point. Mood voters read up to half a point higher early on. The confidence bound already handles small counts.
 - **All repeated pairs count as repeats**, not only probes. Small albums run out of new pairs.
-- **Refitting the resamples with the displayed ranking's prior (1) was tried and rejected.** It was marginally safer at n = 20–50, but a perfectly consistent voter on a 200-item Glicko album then stuck at 93% (real: 98%).
+- **Refitting the resamples with the displayed ranking's prior (1) was tried and rejected.** It was marginally safer at n = 20–50, but a perfectly consistent voter on a 200-item Glicko album then stuck at 93% (real: 98%). This was tested before the fixes in §5.2 and §5.9.
 - **Fits stop after 300 iterations** instead of 3,000. On a consistent and a low-noise 200-item run the estimates changed by at most 0.03 points.
-- **"Votes to target" is a rough guide.** It assumes the error shrinks with the square root of the votes. The median projection was 0.76–1.34 times the votes actually needed, but in the worst group one projection in ten was at least 3.7 times too high.
-- **Side finding:** at n=20, a consistent voter's displayed ranking gets *worse* once every pair has been voted on (99.9% real at 12 votes per item, 95.7% at 30). Glicko-2 pairing then keeps repeating the same few pairs, and the BT prior lets those repeats distort the order. Voting on an album this small past about 10 votes per item does not help. Not fixed.
+- **"Votes to target" is a rough guide.** It assumes the error shrinks with the square root of the votes. In groups with enough cases, the median projection was 0.69–1.33 times the votes actually needed, but in the worst of them one projection in ten was at least 2.7 times too high.
 
 Related changes:
 - **Drop the mean-φ blend** (§3.2; done in the app). It moves the estimate the wrong way under noise. The effect is small, but it carries no information about voter consistency.
@@ -315,6 +318,8 @@ Under noise the gain is small (+0–0.6 points), so present this as robustness a
 | 200 / 6,000 | 12 ms | 0.4 ms | 8 ms | 10 ms |
 | 1,000 / 30,000 | 76 ms | 1.4 ms | 35 ms | 56 ms |
 | 5,000 / 150,000 | 575 ms | 6.6 ms | 185 ms | 247 ms |
+
+**Solver bug, fixed.** The first version updated all items at once without damping. With many consistent votes it could flip between two wrong answers forever and stop wherever the iteration limit caught it. At n=8 with every pair answered 9 times by a perfectly consistent voter, 2 of 28 pairs were in the wrong order; small albums with many votes were affected most. The step is now halved whenever it reverses direction. Checked against an independent exact (Newton) solution for 3–1,000 items, up to 100 votes per item and priors 1, 0.3 and 0.03: at least 99.99% of pairs are in the same order. Scores stored by the old version are redone automatically (`BT_FIT_VERSION`).
 
 **Cost (solver only, from the benchmark):** one fit per ranking refresh: a cold fit takes ≤ 0.5 s at 5,000 items / 150,000 votes, about 5× faster than today's `_recalculate_glicko2` replay. A warm re-fit after new votes takes ≤ 0.13 s (§5.8). It also makes album export/import, recalculation and vote deletion trivially consistent, because the ranking becomes a pure function of the vote history.
 
@@ -376,7 +381,7 @@ Cost per countermeasure:
 
 | Countermeasure | Cost on each vote | Periodic cost | Verdict |
 |---|---|---|---|
-| 5.1 Bootstrap reliability | none, runs in the background | measured, noisy / consistent voter: 0.05 / 0.2 s (200 items / 6,000 votes), 0.4 / 1.7 s (1,000 / 30,000), 2.3 / 10 s (5,000 / 150,000) | Implemented. While voting, recomputed every 10 votes or 2% of votes, whichever is larger; also when the Voting or Albums tab is opened after a change. The longest pause measured on the UI thread was 39 ms. Weak priors for consistent voters converge slowly, hence the higher cost |
+| 5.1 Bootstrap reliability | none, runs in the background | measured, noisy / consistent voter: 0.05 / 0.2 s (200 items / 6,000 votes), 0.4 / 1.7 s (1,000 / 30,000), 2.3 / 10 s (5,000 / 150,000) | Implemented. While voting, recomputed every 10 votes or 2% of votes, whichever is larger; also when the Voting or Albums tab is opened after a change. The longest pause measured on the UI thread was 39 ms. In large albums, weak priors for consistent voters converge slowly, hence the higher cost |
 | 5.2 BT ranking | none, if run in the background | warm re-fit ≤ 0.13 s; cold ≤ 0.5 s | Keep per-album pair counts in memory (no reload per vote); write scores to an indexed `media` column so ranking-tab sorting and paging stay in SQL. A cold fit on album open is faster than the recalculation users already wait for after deleting a vote |
 | 5.3 Per-item decaying K | slightly *less* than today | none | Uses the item's `votes` column instead of counting album media and votes on every vote |
 | 5.4 Tiers | none | O(n × refits), negligible on top of the bootstrap | Derived from the bootstrap resamples; store a tier id per item |
@@ -406,6 +411,30 @@ Cost per countermeasure:
 - **The decaying-K rule (§5.3) still needs a replay** if Elo stays the displayed ranking; the cost is the same as the current Elo replay (middle column). Bootstrap and tiers only need to be marked stale and recomputed in the background.
 
 **Caveat:** the large synthetic albums used for timing showed the bootstrap reading 2–9 points low. The validation in §5.1 confirms that the prior-1 bootstrap is pessimistic for consistent voters at every album size, and that no fixed-prior variant is both safe and accurate without a voter-consistency measurement.
+
+### 5.9 Pairing once items have met everyone *(implemented)*
+
+**Problem:** when the chosen item had no new opponent, the app always asked about its nearest neighbour again. In a consistent voter's 20-item Glicko album the same pair came up about 95 times in 600 votes. In 200-item Glicko albums the most uncertain item could keep its turn although it had nobody new to meet, one pair came up about 500 times in 6,000 votes, and accuracy stopped at 97.6%.
+
+**Change** (`Database.get_pair_for_voting`):
+- If the most uncertain item has nobody new to meet, the least-voted item takes its turn.
+- If that one has nobody new either, it meets its nearest neighbour again, unless they already met more than 5 times more often than the item and its least-met opponent (`MAX_EXTRA_MEETINGS`).
+
+Real accuracy, average over 12–30 votes per item, before → after (both with the fixed solver), and the most meetings of one pair:
+
+| n | Rating | Consistent | Low noise | Noisy (BT 1.0) | Mood | Most meetings |
+|---|---|---|---|---|---|---|
+| 8 | Glicko-2 | 100 → 100 | 99.1 → 99.2 | 94.4 → 93.9 | 92.2 → 90.2 | 75 → 12 |
+| 8 | Elo | 100 → 100 | 99.6 → 99.3 | 94.9 → 93.9 | 93.6 → 90.0 | 41 → 12 |
+| 20 | Glicko-2 | 100 → 100 | 97.3 → 97.5 | 91.2 → 91.1 | 87.3 → 87.5 | 94 → 7 |
+| 20 | Elo | 100 → 100 | 97.7 → 97.4 | 91.1 → 91.2 | 87.8 → 87.6 | 35 → 7 |
+| 50 | Glicko-2 | 99.6 → 99.9 | 95.5 → 95.8 | 89.4 → 90.3 | 85.2 → 85.7 | 138 → 7 |
+| 200 | Glicko-2 | 97.6 → 99.3 | 95.4 → 95.8 | 88.6 → 88.9 | 83.9 → 84.0 | 517 → 2 |
+
+(150 / 60 / 10 seeds at n = 8 / 20 / 50, 3 at n = 200. Elo at 50 and 200 items hardly changes.)
+
+- **Repeating close pairs is useful** for inconsistent voters, so a rule that spreads repeats evenly over all pairs was rejected: with the old solver it cost them 1–3 points at n = 8–20.
+- **The limit has a price in tiny albums:** at n=8, noisy voters lose up to 1 point and mood voters 2–4 points, compared with unlimited repeats. It was accepted because being asked the same question dozens of times is worse.
 
 ---
 

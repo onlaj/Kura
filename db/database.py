@@ -16,6 +16,10 @@ PROBE_RATE = 0.05        # share of served pairs
 PROBE_MIN_GAP = 20       # skip the newest votes, which the voter may still remember
 PROBE_MIN_WINDOW = 50    # look back over max(this, album size) votes
 
+# Once an item has met everyone, close opponents are asked again: repeats help
+# to order them. No opponent may get further ahead of the least-met one than this.
+MAX_EXTRA_MEETINGS = 5
+
 # Change this when the fit changes, so that stored ranking scores are redone.
 BT_FIT_VERSION = "2"
 
@@ -1064,7 +1068,14 @@ class Database:
         if not first_item:
             return None, None
 
-        second_item = self._get_second_item(album_id, first_item, rating_system)
+        second_item = self._get_new_opponent(album_id, first_item, rating_system)
+        if not second_item and rating_system != "elo":
+            # The most uncertain item has met everyone. Asking about it again
+            # and again would starve the others, so use the least-voted item.
+            first_item = self._get_primary_item(album_id, "elo")
+            second_item = self._get_new_opponent(album_id, first_item, rating_system)
+        if not second_item:
+            second_item = self._get_repeat_opponent(album_id, first_item)
         if not second_item:
             return None, None
 
@@ -1170,7 +1181,7 @@ class Database:
         """
         SQL fragment excluding media already compared with first_id in this album.
         Caller must append album_id, first_id, album_id, first_id to params (in
-        that order relative to the placeholders below — see _get_second_item).
+        that order relative to the placeholders below — see _get_new_opponent).
 
         Two lookups on purpose: a single one with OR makes SQLite rescan all the
         album's votes for every candidate (seconds per pair in large albums).
@@ -1186,70 +1197,80 @@ class Database:
             )
         """
 
-    def _get_second_item(self, album_id: int, first_item: tuple, rating_system: str):
+    def _get_new_opponent(self, album_id: int, first_item: tuple, rating_system: str):
         """
-        Pick an informative opponent: rating-nearby, prefer high uncertainty /
-        low votes, avoid rematches when possible.
+        Pick an informative opponent the item has not met yet: rating-nearby,
+        prefer high uncertainty / low votes.
 
-        Items from the previous pair are skipped when any other opponent
-        exists; in tiny albums (2-3 items) the exclusion is dropped so voting
-        continues.
+        Items from the previous pair are skipped. Returns None if that leaves
+        nobody new.
         """
-        last_ids = [i for i in self.last_pairs.get(album_id, ()) if i != first_item[0]]
-
-        rematch_sql = self._rematch_exclusion_sql(first_item[0])
+        exclude_ids = [i for i in self.last_pairs.get(album_id, ()) if i != first_item[0]]
+        exclude_clause = ""
+        if exclude_ids:
+            exclude_clause = f"AND id NOT IN ({','.join('?' * len(exclude_ids))})"
 
         if rating_system == "elo":
             order_tiebreak = "votes ASC, RANDOM()"
         else:
             order_tiebreak = "glicko_phi DESC, votes ASC, RANDOM()"
 
-        for exclude_ids in ((last_ids, []) if last_ids else ([],)):
-            exclude_clause = ""
-            base_params = [first_item[0], album_id]
-            if exclude_ids:
-                placeholders = ",".join(["?"] * len(exclude_ids))
-                exclude_clause = f"AND id NOT IN ({placeholders})"
-                base_params += exclude_ids
+        for max_diff in (100, 200, None):
+            rating_clause = ""
+            params = [first_item[0], album_id, *exclude_ids]
+            if max_diff is not None:
+                rating_clause = "AND ABS(rating - ?) <= ?"
+                params += [first_item[2], max_diff]
+            params += [album_id, first_item[0], album_id, first_item[0]]  # rematch exclusion
+            params += [first_item[2]]  # ORDER BY
 
-            # Try with rematch exclusion first, then allow rematches as fallback.
-            # The last pass (rematches allowed, no rating window) matches any
-            # remaining item, so a None here means the exclusion left nothing.
-            for avoid_rematches in (True, False):
-                for max_diff in (100, 200, None):
-                    rating_clause = ""
-                    params = list(base_params)
-
-                    if max_diff is not None:
-                        rating_clause = "AND ABS(rating - ?) <= ?"
-                        params += [first_item[2], max_diff]
-
-                    rematch_clause = ""
-                    if avoid_rematches:
-                        rematch_clause = rematch_sql
-                        params += [album_id, first_item[0], album_id, first_item[0]]
-
-                    # ORDER BY placeholder must be bound after WHERE placeholders
-                    order_clause = f"ABS(rating - ?) ASC, {order_tiebreak}"
-                    params += [first_item[2]]
-
-                    query = f"""
-                        SELECT id, path, rating, votes
-                        FROM media
-                        WHERE id != ?
-                        AND album_id = ?
-                        {exclude_clause}
-                        {rating_clause}
-                        {rematch_clause}
-                        ORDER BY {order_clause}
-                        LIMIT 1
-                    """
-                    self.cursor.execute(query, params)
-                    result = self.cursor.fetchone()
-                    if result:
-                        return result
-
+            self.cursor.execute(f"""
+                SELECT id, path, rating, votes
+                FROM media
+                WHERE id != ?
+                AND album_id = ?
+                {exclude_clause}
+                {rating_clause}
+                {self._rematch_exclusion_sql(first_item[0])}
+                ORDER BY ABS(rating - ?) ASC, {order_tiebreak}
+                LIMIT 1
+            """, params)
+            result = self.cursor.fetchone()
+            if result:
+                return result
         return None
+
+    def _get_repeat_opponent(self, album_id: int, first_item: tuple):
+        """
+        Pick an opponent for an item that has nobody new to meet: the nearest in
+        rating, unless they met far more often than others (MAX_EXTRA_MEETINGS).
+
+        Items from the previous pair are skipped when any other opponent
+        exists; in tiny albums (2-3 items) they are allowed so voting continues.
+        """
+        first_id = first_item[0]
+        self.cursor.execute("""
+            SELECT m.id, m.path, m.rating, m.votes, COALESCE(met.times, 0)
+            FROM media m
+            LEFT JOIN (
+                SELECT opponent, COUNT(*) AS times FROM (
+                    SELECT loser_id AS opponent FROM votes WHERE album_id = ? AND winner_id = ?
+                    UNION ALL
+                    SELECT winner_id FROM votes WHERE album_id = ? AND loser_id = ?
+                ) GROUP BY opponent
+            ) met ON met.opponent = m.id
+            WHERE m.album_id = ? AND m.id != ?
+        """, (album_id, first_id, album_id, first_id, album_id, first_id))
+        opponents = self.cursor.fetchall()
+        last_ids = self.last_pairs.get(album_id, ())
+        opponents = [o for o in opponents if o[0] not in last_ids] or opponents
+        if not opponents:
+            return None
+
+        limit = min(o[4] for o in opponents) + MAX_EXTRA_MEETINGS
+        random.shuffle(opponents)  # random tie-break
+        return min((o for o in opponents if o[4] <= limit),
+                   key=lambda o: abs(o[2] - first_item[2]))[:4]
 
     def close(self):
         """Close the database connection."""
