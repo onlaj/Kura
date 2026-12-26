@@ -255,6 +255,29 @@ class VoteDeleteWorker(QThread):
             self.error = str(e) or type(e).__name__
 
 
+class VoteEditWorker(QThread):
+    """Worker thread for changing a vote and rebuilding its album's ratings."""
+
+    def __init__(self, vote_id, winner_id, weight, db_path=None):
+        super().__init__()
+        self.vote_id = vote_id
+        self.winner_id = winner_id
+        self.weight = weight
+        self.db_path = db_path or get_database_path()
+        self.error = ""  # set before finished is emitted; empty on success
+
+    def run(self):
+        try:
+            db = Database(self.db_path)
+            try:
+                db.edit_vote(self.vote_id, self.winner_id, self.weight)
+            finally:
+                db.close()
+        except Exception as e:
+            logger.error(f"Error editing vote {self.vote_id}: {e}")
+            self.error = str(e) or type(e).__name__
+
+
 class MediaDeleteWorker(QThread):
     """Worker thread for deleting multiple media files."""
     file_deleted = pyqtSignal(int, bool, str)  # media_id, success, error_message

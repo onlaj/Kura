@@ -117,6 +117,7 @@ class Application:
         )
 
         self.history_tab.votes_deleted.connect(self.on_votes_deleted)
+        self.history_tab.vote_edited.connect(self.on_vote_edited)
 
         # Set history tab reference in voting tab
         self.voting_tab.set_history_tab(self.history_tab)
@@ -252,6 +253,12 @@ class Application:
         self.ranking_tab.set_new_votes_flag()
         self.voting_tab.mark_counts_stale()
         self.albums_tab.set_needs_refresh()
+
+    def on_vote_edited(self):
+        """Mark ranking and reliability stale after a vote was changed."""
+        # Estimates are cached by media and vote counts, which an edit keeps
+        self.reliability_service.invalidate()
+        self.on_votes_deleted()
 
     def refresh_current_tab(self):
         """Apply pending refreshes for the tab the user is looking at."""

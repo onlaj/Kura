@@ -840,8 +840,9 @@ class Database:
         """
         Identify the votes and items an album's BT scores were fitted to.
 
-        IDs are AUTOINCREMENT and votes are never edited in place, so any
-        added or deleted vote or item changes a count or a maximum ID.
+        IDs are AUTOINCREMENT, so any added or deleted vote or item changes a
+        count or a maximum ID. Editing a vote in place changes neither, so
+        edit_vote clears the stored signature instead.
         """
         parts = [f"v{BT_FIT_VERSION}"]
         for table in ("votes", "media"):
@@ -979,7 +980,13 @@ class Database:
     def get_vote_history_page(self, album_id: int, page: int, per_page: int,
                               sort_by: str = "timestamp", sort_order: str = "DESC",
                               search_query: str = None) -> Tuple[List[tuple], int]:
-        """Get paginated vote history with sorting and filtering."""
+        """
+        Get paginated vote history with sorting and filtering.
+
+        Returns:
+            rows (vote_id, timestamp, winner_path, loser_path, winner_id,
+            loser_id, weight) and the total number of matching votes
+        """
         valid_sort = {
             "timestamp": "v.timestamp",
             "winner": "winner_path",
@@ -992,7 +999,10 @@ class Database:
                 v.id,
                 v.timestamp,
                 winner.path as winner_path,
-                loser.path as loser_path
+                loser.path as loser_path,
+                v.winner_id,
+                v.loser_id,
+                v.weight
             FROM votes v
             JOIN media winner ON v.winner_id = winner.id
             JOIN media loser ON v.loser_id = loser.id
@@ -1039,6 +1049,41 @@ class Database:
         except Exception as e:
             self.conn.rollback()
             raise e
+
+    def edit_vote(self, vote_id: int, winner_id: int, weight: int):
+        """
+        Change a vote's winner and weight, then recalculate its album.
+
+        The vote keeps its ID and timestamp, so it stays at its place in the
+        history that ratings are replayed from.
+
+        Args:
+            winner_id: The item that should win; must be one of the vote's two items
+            weight: 1 = normal vote, 2 = double vote
+        """
+        try:
+            self.conn.execute("BEGIN")
+            self.cursor.execute(
+                "SELECT winner_id, loser_id, album_id FROM votes WHERE id = ?", (vote_id,)
+            )
+            row = self.cursor.fetchone()
+            if row is None:
+                raise ValueError("The vote no longer exists")
+            old_winner, old_loser, album_id = row
+            if winner_id not in (old_winner, old_loser):
+                raise ValueError("The winner must be one of the two compared items")
+            loser_id = old_loser if winner_id == old_winner else old_winner
+            self.cursor.execute(
+                "UPDATE votes SET winner_id = ?, loser_id = ?, weight = ? WHERE id = ?",
+                (winner_id, loser_id, max(1, int(weight)), vote_id)
+            )
+            # Counts and IDs are unchanged, so force the next Bradley-Terry refit
+            self.cursor.execute("UPDATE albums SET bt_signature = NULL WHERE id = ?", (album_id,))
+            self._recalculate_ratings([album_id])
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def get_pair_for_voting(self, album_id: int = 1) -> Tuple[Optional[tuple], Optional[tuple]]:
         """

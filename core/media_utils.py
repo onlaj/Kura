@@ -5,13 +5,35 @@ from datetime import datetime
 
 import cv2
 from PyQt6.QtCore import Qt, QEvent
-from PyQt6.QtGui import QImage, QPixmap, QPainter, QColor, QPainterPath
+from PyQt6.QtGui import QIcon, QImage, QPixmap, QPainter, QColor, QPainterPath
 from PyQt6.QtMultimedia import QMediaPlayer
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QSizePolicy
 
 from core.thumb_seek import VIDEO_THUMB_SEEK_CAP_MS, video_thumb_seek_ms
 
 logger = logging.getLogger(__name__)
+
+
+def thumbnail_icon(image, size, device_pixel_ratio=1.0):
+    """
+    Build an icon of exactly `size` with the image centered on it.
+
+    The fixed size keeps text next to icons aligned whatever the image's
+    shape. A None or null image gives a transparent icon. UI thread only.
+    """
+    canvas = QPixmap(size * device_pixel_ratio)
+    canvas.fill(Qt.GlobalColor.transparent)
+    if image is not None and not image.isNull():
+        scaled = image.scaled(
+            canvas.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation
+        )
+        painter = QPainter(canvas)
+        painter.drawImage((canvas.width() - scaled.width()) // 2,
+                          (canvas.height() - scaled.height()) // 2, scaled)
+        painter.end()
+    canvas.setDevicePixelRatio(device_pixel_ratio)
+    return QIcon(canvas)
 
 
 def grab_video_frame(file_path):

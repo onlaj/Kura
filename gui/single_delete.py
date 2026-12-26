@@ -9,9 +9,9 @@ from core.file_delete import DEFAULT_ATTEMPTS
 from core.media_workers import MediaDeleteWorker
 
 
-def show_busy_dialog(parent: QWidget, text: str) -> QProgressDialog:
+def show_busy_dialog(parent: QWidget, text: str, title: str = "Deleting") -> QProgressDialog:
     """
-    Show a window-modal dialog without a cancel button while a delete runs.
+    Show a window-modal dialog without a cancel button while a worker runs.
 
     It blocks input to the window, so no vote can write to the database while
     the worker holds its write transaction. The replay cannot be interrupted
@@ -19,7 +19,7 @@ def show_busy_dialog(parent: QWidget, text: str) -> QProgressDialog:
     """
     dialog = QProgressDialog(text, "", 0, 0, parent)
     dialog.setCancelButton(None)
-    dialog.setWindowTitle("Deleting")
+    dialog.setWindowTitle(title)
     dialog.setWindowModality(Qt.WindowModality.WindowModal)
     dialog.setMinimumDuration(0)
     dialog.setAutoClose(False)

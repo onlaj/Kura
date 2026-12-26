@@ -1,7 +1,7 @@
 # gui/history_tab.py
 import logging
 import os
-from PyQt6.QtCore import Qt, QEvent, pyqtSignal
+from PyQt6.QtCore import Qt, QEvent, QSize, pyqtSignal
 from PyQt6.QtGui import QMovie, QPixmap
 from PyQt6.QtMultimedia import QMediaPlayer
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
@@ -9,16 +9,21 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
                              QComboBox, QPushButton, QLabel, QAbstractItemView, QMessageBox, QCheckBox)
 from core.preview_handler import MediaPreview
 from core.media_handler import ScalableLabel
-from core.media_loader import PreviewLoader, classify_media, preview_max_edge
-from core.media_utils import AspectRatioWidget
+from core.media_loader import PreviewLoader, ThreadedMediaLoader, classify_media, preview_max_edge
+from core.media_utils import AspectRatioWidget, thumbnail_icon
 from core.file_delete import paths_equal
-from gui.vote_delete import VoteDelete
+from gui.vote_edit_dialog import VoteEditDialog
+from gui.vote_tasks import VoteDelete, VoteEdit
 
 logger = logging.getLogger(__name__)
+
+THUMBNAIL_SIZE = QSize(128, 96)
+EDIT_COLUMN = 4
 
 
 class HistoryTab(QWidget):
     votes_deleted = pyqtSignal()
+    vote_edited = pyqtSignal()
 
     def __init__(self, db, media_handler):
         super().__init__()
@@ -29,6 +34,9 @@ class HistoryTab(QWidget):
         self._preview_loader.preview_ready.connect(self._on_preview_ready)
         self._preview_request_id = 0
         self.preview.finished.connect(self._on_preview_dialog_closed)
+        self._thumbnail_loader = ThreadedMediaLoader()
+        self._thumbnail_loader.media_loaded.connect(self._on_thumbnail_loaded)
+        self._thumbnail_items = {}  # path -> table items on this page showing it
         self.current_page = 1
         self.active_album_id = 1
         self.sort_by = "timestamp"
@@ -39,6 +47,7 @@ class HistoryTab(QWidget):
 
         self.selected_votes = set()
         self._vote_delete = None  # running background delete
+        self._vote_edit = None  # running background edit
         self.current_vote_ids = []  # Track vote IDs on current page
         self._needs_refresh = False  # Flag for tracking refresh need
 
@@ -71,6 +80,10 @@ class HistoryTab(QWidget):
         self.search_input.setPlaceholderText("Search files...")
         self.search_input.textChanged.connect(self.on_search_changed)
         control_layout.addWidget(self.search_input)
+
+        self.show_thumbnails = QCheckBox("Show thumbnails")
+        self.show_thumbnails.toggled.connect(self.on_show_thumbnails_toggled)
+        control_layout.addWidget(self.show_thumbnails)
 
         # Add spacer before pagination controls
         control_layout.addStretch()
@@ -118,8 +131,8 @@ class HistoryTab(QWidget):
 
         # Table
         self.table = QTableWidget()
-        self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["", "Date", "Winner", "Loser"])
+        self.table.setColumnCount(5)
+        self.table.setHorizontalHeaderLabels(["", "Date", "Winner", "Loser", ""])
         self.table.horizontalHeader().setSortIndicatorShown(True)
         self.table.horizontalHeader().sectionClicked.connect(self.on_header_clicked)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -128,6 +141,9 @@ class HistoryTab(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.cellDoubleClicked.connect(self.show_history_preview)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(EDIT_COLUMN, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setIconSize(THUMBNAIL_SIZE)
+        self._text_row_height = self.table.verticalHeader().defaultSectionSize()
 
         layout.addWidget(self.table)
 
@@ -144,7 +160,15 @@ class HistoryTab(QWidget):
             self._needs_refresh = False
 
 
+    def on_show_thumbnails_toggled(self, checked):
+        self.table.verticalHeader().setDefaultSectionSize(
+            THUMBNAIL_SIZE.height() + 8 if checked else self._text_row_height
+        )
+        self.load_data()
+
     def load_data(self):
+        self._thumbnail_loader.stop()
+        self._thumbnail_items = {}
         self.table.setRowCount(0)
         self.current_vote_ids = []
         history, total = self.db.get_vote_history_page(
@@ -178,6 +202,14 @@ class HistoryTab(QWidget):
             loser_item = self.create_media_item(row[3])  # Adjusted index for loser path
             self.table.setItem(row_idx, 3, loser_item)
 
+            # Edit column
+            self.table.setCellWidget(row_idx, EDIT_COLUMN, self.create_edit_cell(row))
+
+        if self._thumbnail_items:
+            self._thumbnail_loader.load_media_batch(
+                [(None, path, None, None) for path in self._thumbnail_items]
+            )
+
         # Update pagination
         total_pages = max(1, (total + self.per_page - 1) // self.per_page)
         self.page_label.setText(f"Page {self.current_page} of {total_pages}")
@@ -194,7 +226,26 @@ class HistoryTab(QWidget):
     def create_media_item(self, path):
         item = QTableWidgetItem(os.path.basename(path))
         item.setData(Qt.ItemDataRole.UserRole, path)
+        if self.show_thumbnails.isChecked():
+            item.setIcon(thumbnail_icon(None, THUMBNAIL_SIZE))  # reserves the space
+            self._thumbnail_items.setdefault(path, []).append(item)
         return item
+
+    def _on_thumbnail_loaded(self, result):
+        if result.generation != self._thumbnail_loader.generation or result.thumbnail is None:
+            return
+        icon = thumbnail_icon(result.thumbnail, THUMBNAIL_SIZE, self.devicePixelRatioF())
+        for item in self._thumbnail_items.get(result.file_path, ()):
+            item.setIcon(icon)
+
+    def create_edit_cell(self, vote):
+        button = QPushButton("Edit")
+        button.clicked.connect(lambda _checked, v=vote: self.edit_vote(v))
+        cell = QWidget()  # keeps the button its normal height in tall rows
+        cell_layout = QHBoxLayout(cell)
+        cell_layout.setContentsMargins(4, 0, 4, 0)
+        cell_layout.addWidget(button)
+        return cell
 
     def _on_preview_dialog_closed(self, *_args):
         self._preview_loader.cancel()
@@ -363,6 +414,29 @@ class HistoryTab(QWidget):
         if error:
             QMessageBox.critical(self, "Error", f"Failed to delete votes: {error}")
 
+    def edit_vote(self, vote):
+        """Let the user change a vote, given as a row of get_vote_history_page."""
+        dialog = VoteEditDialog(vote, self)
+        accepted = dialog.exec() == VoteEditDialog.DialogCode.Accepted
+        winner_id, weight = dialog.winner_id(), dialog.weight()
+        dialog.deleteLater()
+        if accepted:
+            # Replays the album's votes, which can take seconds
+            self._vote_edit = VoteEdit(
+                self, self.db.db_path, vote[0], winner_id, weight, self._on_vote_edited
+            )
+
+    def _on_vote_edited(self, error: str):
+        self._vote_edit = None
+        scroll_bar = self.table.verticalScrollBar()
+        position = scroll_bar.value()
+        self.load_data()
+        self.table.doItemsLayout()  # updates the scroll range for the new rows
+        scroll_bar.setValue(position)
+        self.vote_edited.emit()
+        if error:
+            QMessageBox.critical(self, "Error", f"Failed to edit vote: {error}")
+
     def change_items_per_page(self, value):
         """Handle changes to items per page selection"""
         self.per_page = int(value)
@@ -417,6 +491,14 @@ class HistoryTab(QWidget):
             2: "winner",
             3: "loser"
         }
+        if logical_index == EDIT_COLUMN:
+            # Not sortable; put back the arrow Qt moved here
+            sorted_column = next(c for c, name in sort_mapping.items() if name == self.sort_by)
+            self.table.horizontalHeader().setSortIndicator(
+                sorted_column,
+                Qt.SortOrder.DescendingOrder if self.sort_order == "DESC" else Qt.SortOrder.AscendingOrder
+            )
+            return
         new_sort_by = sort_mapping.get(logical_index, "timestamp")
 
         if self.sort_by == new_sort_by:
