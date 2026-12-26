@@ -62,7 +62,13 @@ jobs:
         run: |
           mkdir -p dmg_build
           cp -R dist/Kura.app dmg_build/
-          hdiutil create -volname "Kura" -srcfolder dmg_build -ov -format UDZO Kura-${{ matrix.arch }}.dmg
+          # hdiutil sometimes fails with "Resource busy" on GitHub's runners
+          for attempt in 1 2 3 4 5; do
+            hdiutil create -volname "Kura" -srcfolder dmg_build -ov -format UDZO Kura-${{ matrix.arch }}.dmg && exit 0
+            echo "Attempt $attempt failed"
+            sleep 10
+          done
+          exit 1
       - name: Upload macOS DMG
         uses: actions/upload-artifact@v4
         with:
