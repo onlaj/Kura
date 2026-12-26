@@ -32,10 +32,15 @@ jobs:
           path: dist/Kura.exe
 
   build-macos:
-    runs-on: macos-latest
+    # PyInstaller builds for the machine it runs on, so each arch needs its own runner
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        arch: [x86_64, arm64]
+        include:
+          - arch: x86_64
+            runner: macos-26-intel
+          - arch: arm64
+            runner: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -48,6 +53,11 @@ jobs:
       - name: Build macOS Executable
         run: |
           pyinstaller --onefile --windowed --name Kura --icon="docs/favicon.ico" --add-data "docs/logo.png:docs" main.py
+      - name: Check app architecture
+        run: |
+          archs=$(lipo -archs dist/Kura.app/Contents/MacOS/Kura)
+          echo "Built for: $archs"
+          test "$archs" = "${{ matrix.arch }}"
       - name: Create macOS DMG
         run: |
           mkdir -p dmg_build
@@ -61,6 +71,8 @@ jobs:
 
   release:
     needs: [build-windows, build-macos]
+    # Manual runs only build, so the workflow can be tested without releasing
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
