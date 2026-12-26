@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox, QProgressDialog
 
 from core.media_handler import MediaHandler
 from core.media_workers import MissingFilesScanWorker
+from core.reliability_worker import ReliabilityService
 from db.database import Database
 from gui.history_tab import HistoryTab
 from gui.main_window import MainWindow
@@ -91,7 +92,8 @@ class Application:
     def init_tabs(self):
         """Initialize all application tabs."""
         # Create tabs
-        self.albums_tab = AlbumsTab(self.db)
+        self.reliability_service = ReliabilityService(self.db.db_path)
+        self.albums_tab = AlbumsTab(self.db, self.reliability_service)
         self.albums_tab.album_changed.connect(self.on_album_changed)
         self.albums_tab.check_missing_requested.connect(
             lambda: self.check_missing_files(album_id=None, manual=True)
@@ -110,9 +112,11 @@ class Application:
             self.ranking_tab,
             self.get_total_media_count,
             self.get_total_votes,
+            self.reliability_service,
             get_album_rating_system=self.db.get_album_rating_system,
-            get_mean_glicko_phi=self.db.get_mean_glicko_phi,
         )
+
+        self.history_tab.votes_deleted.connect(self.on_votes_deleted)
 
         # Set history tab reference in voting tab
         self.voting_tab.set_history_tab(self.history_tab)
@@ -236,11 +240,18 @@ class Application:
 
     def on_media_changed(self):
         """Mark dependent views stale after media was added, removed, or relocated."""
+        self.reliability_service.invalidate()
         self.ranking_tab.invalidate_total_media_count_cache()
         self.ranking_tab.set_new_files_flag()
         self.voting_tab.mark_stale()
         self.albums_tab.set_needs_refresh()
         self.refresh_current_tab()
+
+    def on_votes_deleted(self):
+        """Mark counts, ranking, and reliability stale after votes were deleted."""
+        self.ranking_tab.set_new_votes_flag()
+        self.voting_tab.mark_counts_stale()
+        self.albums_tab.set_needs_refresh()
 
     def refresh_current_tab(self):
         """Apply pending refreshes for the tab the user is looking at."""
@@ -299,6 +310,7 @@ class Application:
 
     def cleanup(self):
         """Clean up resources before exit."""
+        self.reliability_service.shutdown()
         self.db.close()
 
 

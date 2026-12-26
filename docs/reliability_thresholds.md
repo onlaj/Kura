@@ -163,6 +163,8 @@ Implement smoothing or penalty mechanisms for conflicting votes. By reducing the
 ---
 
 ## 4. Reliability Calculation Improvements
+> **Update:** the app no longer shows this vote-count curve on its own. It shows the lower of the curve (without the φ blend) and an estimate made from the votes themselves, because the curve alone overstates reliability for inconsistent voters. See [noisy_voters_and_cycles.md §5.1](noisy_voters_and_cycles.md). The Dynamic-Elo K switch still uses the curve.
+
 The UI reliability estimate is now **system-aware** and calibrated to the empirical vote densities above:
 
 1. **Initial Phase:** Rapid early gains as coarse order appears

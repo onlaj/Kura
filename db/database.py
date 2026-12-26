@@ -27,6 +27,29 @@ def get_database_path():
     db_dir.mkdir(parents=True, exist_ok=True)
     return str(db_dir / "media_ratings.db")
 
+def load_album_votes(cursor: sqlite3.Cursor, album_id: int) -> Tuple[list, tuple, tuple, tuple]:
+    """
+    Read an album's votes for a Bradley-Terry fit.
+
+    Returns:
+        media rows (id, bt_score), then winner indices into those rows, loser
+        indices and weights, oldest vote first
+    """
+    cursor.execute("SELECT id, bt_score FROM media WHERE album_id = ? ORDER BY id", (album_id,))
+    media = cursor.fetchall()
+    index = {media_id: k for k, (media_id, _) in enumerate(media)}
+    cursor.execute(
+        "SELECT winner_id, loser_id, weight FROM votes WHERE album_id = ? ORDER BY id", (album_id,)
+    )
+    votes = [
+        (index[winner], index[loser], weight)
+        for winner, loser, weight in cursor.fetchall()
+        if winner in index and loser in index and winner != loser
+    ]
+    winners, losers, weights = zip(*votes) if votes else ((), (), ())
+    return media, winners, losers, weights
+
+
 class Database:
     def __init__(self, db_path: str = None):
         """
@@ -623,17 +646,6 @@ class Database:
             logger.error(f"Error updating ratings: {str(e)}")
             raise e
 
-    def get_mean_glicko_phi(self, album_id: int) -> Optional[float]:
-        """Average Glicko RD (phi) for an album, or None if empty."""
-        self.cursor.execute(
-            "SELECT AVG(glicko_phi) FROM media WHERE album_id = ?",
-            (album_id,)
-        )
-        result = self.cursor.fetchone()
-        if result is None or result[0] is None:
-            return None
-        return float(result[0])
-
     def get_total_votes(self, album_id: int) -> int:
         """Get total number of votes cast in an album."""
         self.cursor.execute("SELECT COUNT(*) FROM votes WHERE album_id = ?", (album_id,))
@@ -850,21 +862,7 @@ class Database:
 
         from core import bradley_terry
 
-        self.cursor.execute(
-            "SELECT id, bt_score FROM media WHERE album_id = ? ORDER BY id", (album_id,)
-        )
-        media = self.cursor.fetchall()
-        index = {media_id: k for k, (media_id, _) in enumerate(media)}
-
-        self.cursor.execute(
-            "SELECT winner_id, loser_id, weight FROM votes WHERE album_id = ?", (album_id,)
-        )
-        votes = [
-            (index[winner], index[loser], weight)
-            for winner, loser, weight in self.cursor.fetchall()
-            if winner in index and loser in index and winner != loser
-        ]
-        winners, losers, weights = zip(*votes) if votes else ((), (), ())
+        media, winners, losers, weights = load_album_votes(self.cursor, album_id)
 
         # Start from the previous scores: a few new votes then converge quickly
         previous = [bradley_terry.RATING_CENTER if score is None else score for _, score in media]
@@ -1122,21 +1120,11 @@ class Database:
         Returns:
             Tuple[int, int]: (repeats answered the same way, all repeats)
         """
-        self.cursor.execute(
-            "SELECT winner_id, loser_id FROM votes WHERE album_id = ? ORDER BY id", (album_id,)
-        )
-        first_winner = {}
-        previous = None
-        agreed = total = 0
-        for winner, loser in self.cursor.fetchall():
-            pair = (winner, loser) if winner < loser else (loser, winner)
-            if pair not in first_winner:
-                first_winner[pair] = winner
-            elif pair != previous:
-                total += 1
-                agreed += first_winner[pair] == winner
-            previous = pair
-        return agreed, total
+        from core.reliability_estimator import find_repeats
+
+        _, winners, losers, _ = load_album_votes(self.cursor, album_id)
+        repeats, _, agreed = find_repeats(winners, losers)
+        return agreed, len(repeats)
 
     def _get_primary_item(self, album_id: int, rating_system: str):
         """

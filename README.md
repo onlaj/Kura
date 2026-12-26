@@ -32,7 +32,7 @@ Basically, it's useful any time personal taste matters more than objective metri
 Kura also:
 - Shows you the least-voted (Elo) or least-certain (Glicko-2) items first
 - Avoids repeating pairs you've already compared, except for about 1 in 20, which it asks again to check how consistent your choices are
-- Tracks how settled the rankings are with a reliability score
+- Estimates how accurate the ranking is from your votes and how consistently you answer repeated pairs
 
 
 ## Features
@@ -41,7 +41,7 @@ Kura also:
 - Viewing: Sort by score/votes/name, fullscreen previews, adjustable grid sizes, video previews
 - Albums: Create albums, export/import rankings, handle missing files
 - Vote history: See every vote you made and edit it if you change your mind
-- Progress tracking: The reliability score shows when you've compared enough pairs ([threshold rationale](docs/reliability_thresholds.md))
+- Progress tracking: See the estimated reliability, about how many votes the next target needs, and how often you repeat your choices ([threshold rationale](docs/reliability_thresholds.md))
 
 
 ## Why a hen?

@@ -8,7 +8,6 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
                              QLabel, QFrame, QSizePolicy, QCheckBox, QMessageBox,
                              QApplication)
 
-from core.reliability_calculator import ReliabilityCalculator
 from core.media_utils import set_file_info, handle_video_single_click, handle_video_events
 from core.preview_handler import MediaPreview
 from core.media_utils import AspectRatioWidget
@@ -158,7 +157,7 @@ class PreloadPair(QObject):
 class VotingTab(QWidget):
     def __init__(self, get_pair_callback, update_ratings_callback, media_handler,
                  ranking_tab, get_total_media_count, get_total_votes,
-                 get_album_rating_system=None, get_mean_glicko_phi=None):
+                 reliability_service, get_album_rating_system=None):
         super().__init__()
         self.get_pair_callback = get_pair_callback
         self.update_ratings_callback = update_ratings_callback
@@ -168,7 +167,8 @@ class VotingTab(QWidget):
         self.release_callback = None
         self.ui_refresh_callback = None
         self.get_album_rating_system = get_album_rating_system
-        self.get_mean_glicko_phi = get_mean_glicko_phi
+        self.reliability_service = reliability_service
+        self.reliability_service.updated.connect(self._on_reliability_updated)
 
         self.current_left = None
         self.current_right = None
@@ -185,13 +185,13 @@ class VotingTab(QWidget):
 
         self.reliability_label = QLabel()
         self.required_votes_label = QLabel()
+        self.consistency_label = QLabel()
 
         self.get_total_media_count = get_total_media_count
         self.get_total_votes = get_total_votes
         self.total_media = 0
         self.total_votes = 0
         self.rating_system = "glicko2"
-        self.mean_phi = None
 
         self.single_click_timer = QTimer(self)
         self.single_click_timer.setSingleShot(True)
@@ -293,6 +293,14 @@ class VotingTab(QWidget):
         self.required_votes_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.required_votes_label.setStyleSheet("color: #AAAAAA;")
         reliability_layout.addWidget(self.required_votes_label)
+
+        self.consistency_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.consistency_label.setStyleSheet("color: #AAAAAA;")
+        self.consistency_label.setToolTip(
+            "About 1 in 20 pairs is shown again to see how often you choose the same way.\n"
+            "Close calls often change, so 100% is not expected."
+        )
+        reliability_layout.addWidget(self.consistency_label)
 
         layout.addLayout(reliability_layout)
 
@@ -484,6 +492,10 @@ class VotingTab(QWidget):
         self.next_pair.cleanup()
         self._clear_frames()
 
+    def mark_counts_stale(self):
+        """Mark only the counts as needing a reload; the current pair stays."""
+        self._counts_stale = True
+
     def refresh_if_needed(self):
         """Reload counts and/or pair if they were marked stale."""
         if self._counts_stale:
@@ -500,52 +512,23 @@ class VotingTab(QWidget):
             self.rating_system = self.get_album_rating_system(self.active_album_id) or "glicko2"
         else:
             self.rating_system = "glicko2"
-        if self.rating_system != "elo" and self.get_mean_glicko_phi:
-            self.mean_phi = self.get_mean_glicko_phi(self.active_album_id)
-        else:
-            self.mean_phi = None
-        self.update_reliability_info()
+        self.update_reliability_info(exact=True)
 
-    def update_reliability_info(self):
-        """Update reliability information using cached values"""
-        if self.total_media == 0:
-            current_reliability = 0.0
-            target = None
-        else:
-            current_reliability = ReliabilityCalculator.calculate_reliability(
-                self.total_media,
-                self.total_votes,
-                rating_system=self.rating_system,
-                mean_phi=self.mean_phi,
-            )
-            # Determine next target based on current reliability
-            if current_reliability < 85:
-                target = 85
-            elif current_reliability < 94:
-                target = 94
-            else:
-                target = None
+    def update_reliability_info(self, exact=False):
+        """Show reliability using cached counts; the estimate itself runs in the background."""
+        texts = self.reliability_service.describe(
+            self.active_album_id, self.total_media, self.total_votes, self.rating_system, exact
+        )
+        for label, text in zip(
+            (self.reliability_label, self.required_votes_label, self.consistency_label), texts
+        ):
+            label.setText(text)
+            label.setVisible(bool(text))
 
-        # Update reliability labels
-        reliability_text = f"Current Reliability: {current_reliability:.1f}%"
-
-        if target:
-            needed_votes = ReliabilityCalculator.calculate_required_votes(
-                self.total_media,
-                target,
-                rating_system=self.rating_system,
-                mean_phi=self.mean_phi,
-            )
-            remaining = max(0, needed_votes - self.total_votes)
-            votes_text = f"Votes to {target}%: {remaining}"
-        else:
-            if self.total_media == 0:
-                votes_text = "Add media to calculate reliability"
-            else:
-                votes_text = "Maximum Reliability (94%) Reached!"
-
-        self.reliability_label.setText(reliability_text)
-        self.required_votes_label.setText(votes_text)
+    def _on_reliability_updated(self, album_id: int):
+        # Stale counts are reloaded, with the figure, on the next visit
+        if album_id == self.active_album_id and not self._counts_stale:
+            self.update_reliability_info()
 
     def show_preview(self, media_path, media_player=None):
         """Show media preview overlay"""
@@ -590,8 +573,6 @@ class VotingTab(QWidget):
 
         self.ranking_tab.set_new_votes_flag()
         self.total_votes += 1
-        if self.rating_system != "elo" and self.get_mean_glicko_phi:
-            self.mean_phi = self.get_mean_glicko_phi(self.active_album_id)
 
         # Delay the pair replacement
         QTimer.singleShot(150, self._replace_current_pair)

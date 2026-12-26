@@ -1,7 +1,7 @@
 # gui/history_tab.py
 import logging
 import os
-from PyQt6.QtCore import Qt, QEvent
+from PyQt6.QtCore import Qt, QEvent, pyqtSignal
 from PyQt6.QtGui import QMovie, QPixmap
 from PyQt6.QtMultimedia import QMediaPlayer
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 
 class HistoryTab(QWidget):
+    votes_deleted = pyqtSignal()
+
     def __init__(self, db, media_handler):
         super().__init__()
         self.db = db
@@ -350,9 +352,7 @@ class HistoryTab(QWidget):
                 # Clear selection and refresh
                 self.selected_votes.clear()
                 self.load_data()
-                # Refresh ranking tab if needed
-                if hasattr(self.parent(), 'ranking_tab'):
-                    self.parent().ranking_tab.refresh_rankings()
+                self.votes_deleted.emit()
 
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to delete votes: {str(e)}")

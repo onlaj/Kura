@@ -200,7 +200,9 @@ Fraction of fully observed triangles (all three pairs voted on) that are cyclic 
 
 Ordered by impact relative to effort. "Evidence" points to the section above that supports each one.
 
-### 5.1 Make reliability data-driven: a bootstrap estimate *(high priority; calibrated by repeat probes, see validation below)*
+### 5.1 Make reliability data-driven: a bootstrap estimate *(implemented)*
+
+**Status: implemented** in `core/reliability_estimator.py`, run in the background by `core/reliability_worker.py`. The Voting and Albums tabs show `min(vote-count curve, estimate)`, the approximate number of votes to the next target, and how often repeated pairs got the same answer. The curve no longer includes the mean-φ blend. See "As shipped" at the end of this section for the final settings and their accuracy.
 
 **Problem:** §3.2. The UI overstates accuracy by up to 15 points under noise, the "votes to 94%" target is too low, and the Elo K switch fires too early.
 
@@ -271,8 +273,26 @@ What this means:
 
 **Not yet tested:** real users may *remember* a recent pair and repeat their answer from memory. That would inflate the measured consistency, and with it the estimate. The app therefore never re-asks one of the newest 20 votes. Whether that gap is long enough is unknown; a longer one would give less informative (more distant) pairs. Check this with real usage data before trusting the calibrated figure fully.
 
+**As shipped** ([`tests/validate_reliability_estimator.py`](../tests/validate_reliability_estimator.py) runs the app's own estimator; both rating systems; 10 / 6 / 3 seeds at n = 20 / 50 / 200). Error = shown figure − real accuracy of the displayed ranking, as the range of averages over 2–30 votes per item:
+
+| Voters | n = 20 | n = 50 | n = 200 | Highest 95th percentile |
+|---|---|---|---|---|
+| Consistent | −20.2 to +1.6 | −16.3 to −1.7 | −10.8 to −0.8 | +7.0 (n=20, 30 votes per item) |
+| Low noise (BT 3.0) | −16.1 to −2.0 | −12.0 to −1.4 | −9.5 to −1.5 | +1.4 |
+| Noisy (BT 1.5 / 1.0 / 0.75) | −4.8 to −0.7 | −1.3 to +0.2 | −1.1 to +0.4 | +8.2 (2 votes per item); ≤ +5.4 from 12 votes per item |
+| Mood (genuine cycles) | −1.2 to +4.2 | +0.5 to +3.1 | +2.2 to +6.3 | **+11.6** (n=200) |
+
+- **It is pessimistic early on for consistent voters.** At 4 votes per item it reads 9–17 points low. It cannot tell a consistent voter from a lucky one until some repeats exist.
+- **It still reads high for voters with genuine cycles**, on average by up to 6 points.
+- **10 repeats are enough to start calibrating, not 30.** At 5% probes, 30 repeats take about 600 votes whatever the album size, so small albums stayed uncalibrated for most of their life. Starting at 10 made consistent voters read up to 6 points less pessimistic at n=50, and changed noisy voters by less than half a point. The one worse case was the mood voter at n=200 and 2 votes per item (95th percentile +8.5 instead of +3.5). The confidence bound already handles small counts.
+- **All repeated pairs count as repeats**, not only probes. Small albums run out of new pairs.
+- **Refitting the resamples with the displayed ranking's prior (1) was tried and rejected.** It was marginally safer at n = 20–50, but a perfectly consistent voter on a 200-item Glicko album then stuck at 93% (real: 98%).
+- **Fits stop after 300 iterations** instead of 3,000. On a consistent and a low-noise 200-item run the estimates changed by at most 0.03 points.
+- **"Votes to target" is a rough guide.** It assumes the error shrinks with the square root of the votes. The median projection was 0.76–1.34 times the votes actually needed, but in the worst group one projection in ten was at least 3.7 times too high.
+- **Side finding:** at n=20, a consistent voter's displayed ranking gets *worse* once every pair has been voted on (99.9% real at 12 votes per item, 95.7% at 30). Glicko-2 pairing then keeps repeating the same few pairs, and the BT prior lets those repeats distort the order. Voting on an album this small past about 10 votes per item does not help. Not fixed.
+
 Related changes:
-- **Drop the mean-φ blend** (§3.2). It moves the estimate the wrong way under noise. The effect is small, but it carries no information about voter consistency.
+- **Drop the mean-φ blend** (§3.2; done in the app). It moves the estimate the wrong way under noise. The effect is small, but it carries no information about voter consistency.
 - **Drive the Dynamic-Elo K switch from the data**, e.g. from the bootstrap estimate, or replace it with §5.3.
 
 ### 5.2 Rank by an offline Bradley–Terry refit *(high priority; tested)*
@@ -316,7 +336,7 @@ Under noise the gain is small (+0–0.6 points), so present this as robustness a
 
 ### 5.5 Consistency probes: a small share of deliberate repeats *(implemented; 5.1 depends on it)*
 
-**Status: implemented** in `Database._get_probe_pair`. Each served pair has a 5% chance of being a repeat, drawn from pairs voted on exactly once within the last max(50, n) votes, excluding the newest 20 votes and the items just shown. Left and right are shuffled. The answer is an ordinary vote, so no schema change was needed. `Database.get_vote_consistency` derives the repeat rate from the history; it ignores double votes that older versions stored as two rows. The rate is **not shown in the app yet**; that belongs with §5.1. Preferring cycle-closing pairs was not implemented.
+**Status: implemented** in `Database._get_probe_pair`. Each served pair has a 5% chance of being a repeat, drawn from pairs voted on exactly once within the last max(50, n) votes, excluding the newest 20 votes and the items just shown. Left and right are shuffled. The answer is an ordinary vote, so no schema change was needed. `Database.get_vote_consistency` derives the repeat rate from the history; it ignores double votes that older versions stored as two rows. The app shows the rate once there are 10 repeats. Preferring cycle-closing pairs was not implemented.
 
 **Problem:** the app cannot tell a careless voter from a careful one, or noise cycles from real ones (§4.3).
 
@@ -356,14 +376,14 @@ Cost per countermeasure:
 
 | Countermeasure | Cost on each vote | Periodic cost | Verdict |
 |---|---|---|---|
-| 5.1 Bootstrap reliability | none, if run in the background | 0.2–1.1 s at 5,000 items | Background worker, recomputed every ~50 votes or ~2% of votes, whichever is larger, and when the ranking tab opens. Show the last value with its vote count. A loose tolerance (10⁻³) and 10 refits gave the same estimate (±0.3) as tight/20 at ~⅕ the time |
+| 5.1 Bootstrap reliability | none, runs in the background | measured, noisy / consistent voter: 0.05 / 0.2 s (200 items / 6,000 votes), 0.4 / 1.7 s (1,000 / 30,000), 2.3 / 10 s (5,000 / 150,000) | Implemented. While voting, recomputed every 10 votes or 2% of votes, whichever is larger; also when the Voting or Albums tab is opened after a change. The longest pause measured on the UI thread was 39 ms. Weak priors for consistent voters converge slowly, hence the higher cost |
 | 5.2 BT ranking | none, if run in the background | warm re-fit ≤ 0.13 s; cold ≤ 0.5 s | Keep per-album pair counts in memory (no reload per vote); write scores to an indexed `media` column so ranking-tab sorting and paging stay in SQL. A cold fit on album open is faster than the recalculation users already wait for after deleting a vote |
 | 5.3 Per-item decaying K | slightly *less* than today | none | Uses the item's `votes` column instead of counting album media and votes on every vote |
 | 5.4 Tiers | none | O(n × refits), negligible on top of the bootstrap | Derived from the bootstrap resamples; store a tier id per item |
 | 5.5 Consistency probes | on ~5% of pairs: 0.2 ms (200 items / 6,000 votes), 0.7 ms (1,000 / 30,000), 4 ms (5,000 / 150,000), measured | reading the repeat rate: 3 / 15 / 82 ms | Implemented. Do not read the repeat rate on every vote |
 | 5.6 Tie answer | none | none | Needs a draw flag in `votes` (schema migration) |
 
-**Rule of thumb:** nothing here needs to touch the vote path. Elo/Glicko pairing and updates stay exactly as they are. Everything new runs in a debounced background job whose worst case at 5,000 items / 150,000 votes is about 1 s, and well under 0.3 s for albums up to 1,000 items.
+**Rule of thumb:** nothing here needs to touch the vote path. Elo/Glicko pairing and updates stay exactly as they are. Everything new runs in a debounced background job whose worst case is about 10 s at 5,000 items / 150,000 votes and under 2 s up to 1,000 items / 30,000 votes.
 
 **Deleting items or votes** ([`tests/benchmark_delete_cost.py`](../tests/benchmark_delete_cost.py), real `Database` class, on-disk SQLite, one mid-ranked item deleted):
 
@@ -413,4 +433,5 @@ python tests/benchmark_fix_costs.py     # cost of the countermeasures at 200–5
 python tests/benchmark_delete_cost.py   # deleting an item: full replay vs BT re-fit (§5.8)
 python tests/validate_reliability_large.py 200 500 1000   # reliability estimators at larger sizes (§5.1); n=200 alone takes ~10 min on 8 cores
 python tests/simulate_probe_calibration.py 200 --grid 1,0.3,0.1,0.03   # repeat-probe calibration (§5.1)
+python tests/validate_reliability_estimator.py          # the estimator as shipped (§5.1); under a minute on 8 cores
 ```

@@ -8,7 +8,6 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
 from PyQt6.QtCore import pyqtSignal, Qt, QSortFilterProxyModel, QSize
 import math
 
-from core.reliability_calculator import ReliabilityCalculator
 from core.media_workers import AlbumExportWorker, AlbumImportWorker
 from db.database import get_database_path
 
@@ -17,9 +16,11 @@ class AlbumsTab(QWidget):
     album_changed = pyqtSignal(int, str)  # Emits (album_id, album_name)
     check_missing_requested = pyqtSignal()  # User asked to check for missing files
 
-    def __init__(self, db):
+    def __init__(self, db, reliability_service):
         super().__init__()
         self.db = db
+        self.reliability_service = reliability_service
+        self.reliability_service.updated.connect(self._on_reliability_updated)
         self.active_album_id = 1
         self.current_page = 1
         self.per_page = 10
@@ -331,6 +332,7 @@ class AlbumsTab(QWidget):
         self.lbl_total_votes = QLabel("Total Votes: 0")
         self.lbl_reliability = QLabel("Reliability: 0%")
         self.lbl_votes_needed = QLabel("Votes to 90%: 0")
+        self.lbl_consistency = QLabel("")
 
         # Add to layout
         stats_layout.addWidget(QLabel("<b>Media Counts:</b>"), 0, 0)
@@ -346,6 +348,7 @@ class AlbumsTab(QWidget):
         stats_layout.addWidget(self.lbl_total_votes, 3, 1)
         stats_layout.addWidget(self.lbl_reliability, 4, 1)
         stats_layout.addWidget(self.lbl_votes_needed, 5, 1)
+        stats_layout.addWidget(self.lbl_consistency, 6, 1)
 
         self.stats_group.setLayout(stats_layout)
         self.layout().insertWidget(1, self.stats_group)
@@ -360,6 +363,7 @@ class AlbumsTab(QWidget):
             self.lbl_total_votes.setText("Total Votes: 0")
             self.lbl_reliability.setText("Reliability: 0%")
             self.lbl_votes_needed.setText("Add albums to view stats")
+            self.lbl_consistency.setText("")
             return
 
         """Update statistics for currently selected album."""
@@ -369,19 +373,6 @@ class AlbumsTab(QWidget):
 
         # Get votes
         total_votes = self.db.get_total_votes(self.active_album_id)
-
-        # Calculate reliability (system-aware; blend mean phi for Glicko albums)
-        rating_system = self.db.get_album_rating_system(self.active_album_id)
-        mean_phi = None
-        if rating_system != "elo":
-            mean_phi = self.db.get_mean_glicko_phi(self.active_album_id)
-        reliability = ReliabilityCalculator.calculate_reliability(
-            total_media, total_votes, rating_system=rating_system, mean_phi=mean_phi
-        )
-        target = 94 if reliability >= 85 else 85
-        votes_needed = ReliabilityCalculator.calculate_required_votes(
-            total_media, target, rating_system=rating_system, mean_phi=mean_phi
-        ) - total_votes
 
         # Format size
         total_size_mb = media_counts['total_size'] / (1024 * 1024)
@@ -393,8 +384,25 @@ class AlbumsTab(QWidget):
         self.lbl_videos.setText(f"Videos: {media_counts['video']}")
         self.lbl_total_size.setText(f"Total Size: {total_size_mb:.2f} MB")
         self.lbl_total_votes.setText(f"Total Votes: {total_votes}")
-        self.lbl_reliability.setText(f"Reliability: {reliability:.1f}%")
-        self.lbl_votes_needed.setText(f"Votes to {target}%: {max(votes_needed, 0)}")
+        self._show_reliability(total_media, total_votes)
+
+    def _show_reliability(self, total_media: int, total_votes: int):
+        """Show reliability; the estimate itself runs in the background."""
+        texts = self.reliability_service.describe(
+            self.active_album_id, total_media, total_votes,
+            self.db.get_album_rating_system(self.active_album_id), exact=True
+        )
+        for label, text in zip(
+            (self.lbl_reliability, self.lbl_votes_needed, self.lbl_consistency), texts
+        ):
+            label.setText(text)
+
+    def _on_reliability_updated(self, album_id: int):
+        # While votes are pending, the next visit to this tab refreshes everything
+        if album_id == self.active_album_id and not self._needs_refresh:
+            self._show_reliability(
+                self.db.get_total_media_count(album_id), self.db.get_total_votes(album_id)
+            )
 
 
     def export_album(self):
