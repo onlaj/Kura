@@ -1,5 +1,7 @@
 import sqlite3
 
+RATING_SYSTEMS = ("glicko2", "elo")
+
 def export_album(db, album_id: int, file_path: str):
     try:
         backup_conn = sqlite3.connect(file_path)
@@ -11,7 +13,8 @@ def export_album(db, album_id: int, file_path: str):
                 id INTEGER PRIMARY KEY,
                 name TEXT UNIQUE NOT NULL,
                 created_at DATETIME,
-                total_media INTEGER
+                total_media INTEGER,
+                rating_system TEXT
             )
         """)
         backup_cursor.execute("""
@@ -45,11 +48,11 @@ def export_album(db, album_id: int, file_path: str):
 
         # Export album data
         album_data = db.cursor.execute(
-            "SELECT id, name, created_at, total_media FROM albums WHERE id = ?",
+            "SELECT id, name, created_at, total_media, rating_system FROM albums WHERE id = ?",
             (album_id,)
         ).fetchone()
         backup_cursor.execute(
-            "INSERT INTO albums VALUES (?, ?, ?, ?)", album_data
+            "INSERT INTO albums VALUES (?, ?, ?, ?, ?)", album_data
         )
 
         # Export media data
@@ -79,6 +82,24 @@ def export_album(db, album_id: int, file_path: str):
     except Exception as e:
         raise e
 
+def _backup_rating_system(backup_cursor, backup_album) -> str:
+    """
+    Rating system of the album in a backup.
+
+    Older backups did not store it, but it shows in the items: every Glicko-2
+    vote lowers the uncertainty (phi) of both items below the initial 350,
+    while Elo votes leave it alone. Without votes it cannot be told, so the
+    default is used.
+    """
+    if len(backup_album) > 4 and backup_album[4] in RATING_SYSTEMS:
+        return backup_album[4]
+    voted, untouched = backup_cursor.execute(
+        """SELECT COUNT(*), COALESCE(SUM(glicko_phi IS NULL OR glicko_phi = 350), 0)
+        FROM media WHERE album_id = ? AND votes > 0""",
+        (backup_album[0],)
+    ).fetchone()
+    return "elo" if voted and voted == untouched else "glicko2"
+
 def import_album(db, file_path: str, new_name: str = None):
     try:
         backup_conn = sqlite3.connect(file_path)
@@ -102,8 +123,8 @@ def import_album(db, file_path: str, new_name: str = None):
 
         # Create new album with original timestamp
         db.cursor.execute(
-            "INSERT INTO albums (name, created_at, total_media) VALUES (?, ?, ?)",
-            (new_name, backup_album[2], backup_album[3])
+            "INSERT INTO albums (name, created_at, total_media, rating_system) VALUES (?, ?, ?, ?)",
+            (new_name, backup_album[2], backup_album[3], _backup_rating_system(backup_cursor, backup_album))
         )
         new_album_id = db.cursor.lastrowid
 
