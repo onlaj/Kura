@@ -1178,17 +1178,20 @@ class Database:
     def _rematch_exclusion_sql(self, first_id: int):
         """
         SQL fragment excluding media already compared with first_id in this album.
-        Caller must append album_id, first_id, first_id to params (in that order
-        relative to the placeholders below — see _get_second_item).
+        Caller must append album_id, first_id, album_id, first_id to params (in
+        that order relative to the placeholders below — see _get_second_item).
+
+        Two lookups on purpose: a single one with OR makes SQLite rescan all the
+        album's votes for every candidate (seconds per pair in large albums).
         """
         return """
-            AND NOT EXISTS (
-                SELECT 1 FROM votes v
-                WHERE v.album_id = ?
-                  AND (
-                    (v.winner_id = ? AND v.loser_id = media.id)
-                    OR (v.winner_id = media.id AND v.loser_id = ?)
-                  )
+            AND id NOT IN (
+                SELECT loser_id FROM votes
+                WHERE album_id = ? AND winner_id = ? AND loser_id IS NOT NULL
+            )
+            AND id NOT IN (
+                SELECT winner_id FROM votes
+                WHERE album_id = ? AND loser_id = ? AND winner_id IS NOT NULL
             )
         """
 
@@ -1233,7 +1236,7 @@ class Database:
                     rematch_clause = ""
                     if avoid_rematches:
                         rematch_clause = rematch_sql
-                        params += [album_id, first_item[0], first_item[0]]
+                        params += [album_id, first_item[0], album_id, first_item[0]]
 
                     # ORDER BY placeholder must be bound after WHERE placeholders
                     order_clause = f"ABS(rating - ?) ASC, {order_tiebreak}"
