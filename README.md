@@ -38,7 +38,7 @@ Kura also:
 ## Features
 
 - Media support: Images (JPG/PNG/WEBP), GIFs, and videos (MP4/MOV/MKV/M4V/WMV/WEBM)
-- Viewing: Sort by score/votes/name, fullscreen previews, adjustable grid sizes, video previews
+- Viewing: Sort by score/votes/name, fullscreen previews, adjustable grid sizes, video previews, open a file in its default app or show it in its folder
 - Albums: Create albums, export/import rankings, handle missing files
 - Vote history: See every vote you made and edit it if you change your mind
 - Progress tracking: See the estimated reliability, about how many votes the next target needs, and how often you repeat your choices ([threshold rationale](docs/reliability_thresholds.md))

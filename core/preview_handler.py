@@ -2,7 +2,9 @@
 from PyQt6.QtCore import Qt, QEvent, QTimer, QUrl
 from PyQt6.QtGui import QKeyEvent, QDesktopServices
 from PyQt6.QtMultimedia import QMediaPlayer
-from PyQt6.QtWidgets import QDialog, QVBoxLayout, QSizePolicy, QPushButton, QHBoxLayout, QWidget
+from PyQt6.QtWidgets import QDialog, QVBoxLayout, QSizePolicy, QPushButton, QHBoxLayout, QWidget, QMessageBox
+
+from core.file_manager import show_in_file_manager
 
 
 class MediaPreview(QDialog):
@@ -87,8 +89,17 @@ class MediaPreview(QDialog):
         self.open_button.hide()
         self.open_button.clicked.connect(self.open_in_system_app)
 
-        # Add open button to top layout
+        # Create "Show in Folder" button
+        self.show_in_folder_button = QPushButton("Show in Folder")
+        self.show_in_folder_button.setStyleSheet(self.open_button.styleSheet())
+        # Keep focus on the preview so arrow keys still navigate after a click
+        self.show_in_folder_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.show_in_folder_button.hide()
+        self.show_in_folder_button.clicked.connect(self.show_in_folder)
+
+        # Add file buttons to top layout
         self.top_layout.addWidget(self.open_button)
+        self.top_layout.addWidget(self.show_in_folder_button)
         self.top_layout.addStretch()
 
         # Create media container with semi-transparent background
@@ -179,6 +190,7 @@ class MediaPreview(QDialog):
         # Store the media path
         self.current_media_path = media_path
         self.open_button.setVisible(media_path is not None)
+        self.show_in_folder_button.setVisible(media_path is not None)
 
         # Set size policy to expand in both directions
         media_widget.setSizePolicy(QSizePolicy.Policy.Expanding,
@@ -247,6 +259,15 @@ class MediaPreview(QDialog):
         if self.current_media_path:
             url = QUrl.fromLocalFile(self.current_media_path)
             QDesktopServices.openUrl(url)
+
+    def show_in_folder(self):
+        """Show the current media file selected in the system file manager"""
+        if self.current_media_path and not show_in_file_manager(self.current_media_path):
+            QMessageBox.warning(
+                self,
+                "File Not Found",
+                f"Could not show this file in its folder:\n{self.current_media_path}"
+            )
 
     def set_navigation_callbacks(self, on_prev=None, on_next=None):
         """Set callbacks for navigation"""
