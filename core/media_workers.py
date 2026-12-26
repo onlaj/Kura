@@ -234,6 +234,27 @@ class AlbumImportWorker(QThread):
             db.close()
 
 
+class VoteDeleteWorker(QThread):
+    """Worker thread for deleting votes and rebuilding the affected albums' ratings."""
+
+    def __init__(self, vote_ids, db_path=None):
+        super().__init__()
+        self.vote_ids = list(vote_ids)
+        self.db_path = db_path or get_database_path()
+        self.error = ""  # set before finished is emitted; empty on success
+
+    def run(self):
+        try:
+            db = Database(self.db_path)
+            try:
+                db.delete_votes(self.vote_ids)
+            finally:
+                db.close()
+        except Exception as e:
+            logger.error(f"Error deleting votes: {e}")
+            self.error = str(e) or type(e).__name__
+
+
 class MediaDeleteWorker(QThread):
     """Worker thread for deleting multiple media files."""
     file_deleted = pyqtSignal(int, bool, str)  # media_id, success, error_message

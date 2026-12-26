@@ -12,6 +12,7 @@ from core.media_handler import ScalableLabel
 from core.media_loader import PreviewLoader, classify_media, preview_max_edge
 from core.media_utils import AspectRatioWidget
 from core.file_delete import paths_equal
+from gui.vote_delete import VoteDelete
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ class HistoryTab(QWidget):
         self._is_programmatic_change = False
 
         self.selected_votes = set()
+        self._vote_delete = None  # running background delete
         self.current_vote_ids = []  # Track vote IDs on current page
         self._needs_refresh = False  # Flag for tracking refresh need
 
@@ -345,17 +347,21 @@ class HistoryTab(QWidget):
         )
 
         if reply == QMessageBox.StandardButton.Yes:
-            try:
-                # Deletes the votes and replays only the albums they belonged to
-                self.db.delete_votes(list(self.selected_votes))
+            # Replays only the affected albums, but that can take seconds
+            self._vote_delete = VoteDelete(
+                self, self.db.db_path, self.selected_votes, self._on_votes_deleted
+            )
 
-                # Clear selection and refresh
-                self.selected_votes.clear()
-                self.load_data()
-                self.votes_deleted.emit()
-
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to delete votes: {str(e)}")
+    def _on_votes_deleted(self, error: str):
+        self._vote_delete = None
+        if not error:
+            self.selected_votes.clear()
+        # Also after an error: the votes may be gone if only the replay failed
+        self.current_page = min(self.current_page, self.get_total_pages())
+        self.load_data()
+        self.votes_deleted.emit()
+        if error:
+            QMessageBox.critical(self, "Error", f"Failed to delete votes: {error}")
 
     def change_items_per_page(self, value):
         """Handle changes to items per page selection"""

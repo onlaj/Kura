@@ -9,15 +9,32 @@ from core.file_delete import DEFAULT_ATTEMPTS
 from core.media_workers import MediaDeleteWorker
 
 
+def show_busy_dialog(parent: QWidget, text: str) -> QProgressDialog:
+    """
+    Show a window-modal dialog without a cancel button while a delete runs.
+
+    It blocks input to the window, so no vote can write to the database while
+    the worker holds its write transaction. The replay cannot be interrupted
+    midway, hence no cancelling.
+    """
+    dialog = QProgressDialog(text, "", 0, 0, parent)
+    dialog.setCancelButton(None)
+    dialog.setWindowTitle("Deleting")
+    dialog.setWindowModality(Qt.WindowModality.WindowModal)
+    dialog.setMinimumDuration(0)
+    dialog.setAutoClose(False)
+    dialog.setAutoReset(False)
+    dialog.show()
+    return dialog
+
+
 class SingleMediaDelete(QObject):
     """
     Delete one media item (and optionally its file) without blocking the UI.
 
     After a delete, the album's ratings are rebuilt by replaying its votes.
     That takes time proportional to the album's vote count (over a second for
-    ~150k votes), so it runs in MediaDeleteWorker. Meanwhile a window-modal
-    busy dialog blocks input to the window, so no vote can write to the
-    database while the worker holds its write transaction.
+    ~150k votes), so it runs in MediaDeleteWorker behind a busy dialog.
 
     Callers must release in-app handles for the file (on the UI thread)
     before constructing this when delete_from_disk is True.
@@ -33,14 +50,7 @@ class SingleMediaDelete(QObject):
         self._error = ""
 
         name = os.path.basename(file_path) if file_path else f"item {media_id}"
-        self.dialog = QProgressDialog(f"Deleting {name}…", "", 0, 0, parent)
-        self.dialog.setCancelButton(None)  # the replay cannot be interrupted midway
-        self.dialog.setWindowTitle("Deleting")
-        self.dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        self.dialog.setMinimumDuration(0)
-        self.dialog.setAutoClose(False)
-        self.dialog.setAutoReset(False)
-        self.dialog.show()
+        self.dialog = show_busy_dialog(parent, f"Deleting {name}…")
 
         self.worker = MediaDeleteWorker(
             [(media_id, file_path)], delete_from_disk, db_path, attempts=DEFAULT_ATTEMPTS

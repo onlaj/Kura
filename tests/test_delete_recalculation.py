@@ -181,3 +181,73 @@ class TestSingleDeleteOffUiThread:
         finally:
             database.close()
         parent.deleteLater()
+
+
+class TestVoteDeleteOffUiThread:
+    @pytest.fixture
+    def tab(self, app, db, monkeypatch):
+        from core.media_handler import MediaHandler
+        from gui import history_tab
+
+        yes = history_tab.QMessageBox.StandardButton.Yes
+        self.errors = []
+        monkeypatch.setattr(history_tab.QMessageBox, "question", lambda *a, **k: yes)
+        monkeypatch.setattr(history_tab.QMessageBox, "critical", lambda *a, **k: self.errors.append(a[2]))
+        history = history_tab.HistoryTab(db, MediaHandler())
+        yield history
+        history.deleteLater()
+
+    @staticmethod
+    def _delete_and_wait(tab):
+        """Delete the selected votes; returns timer ticks seen while it ran."""
+        loop, ticks, timer = QEventLoop(), [], QTimer()
+        timer.timeout.connect(lambda: ticks.append(1))
+        timer.start(5)
+        tab.votes_deleted.connect(loop.quit)
+        tab.delete_selected_votes()
+        assert tab._vote_delete.dialog.isModal()
+        QTimer.singleShot(30_000, loop.quit)  # safety net
+        loop.exec()
+        timer.stop()
+        assert tab._vote_delete is None
+        return len(ticks)
+
+    def test_event_loop_keeps_running_and_ratings_match_a_full_replay(self, db, tab):
+        album_id, _ = _album(db, "big", "glicko2", n_items=300, n_votes=20_000, seed=1)
+        tab.set_active_album(album_id)
+        tab.load_data()
+        tab.select_all_on_page()
+        deleted = set(tab.selected_votes)
+
+        assert self._delete_and_wait(tab) >= 5
+        assert db.get_total_votes(album_id) == 20_000 - len(deleted)
+        assert not tab.selected_votes and not deleted & set(tab.current_vote_ids)
+        query = "SELECT rating, votes FROM media WHERE album_id = ? ORDER BY id"
+        after = db.cursor.execute(query, (album_id,)).fetchall()
+        db._recalculate_ratings([album_id])
+        assert db.cursor.execute(query, (album_id,)).fetchall() == after
+        assert self.errors == []
+
+    def test_emptied_last_page_shows_the_page_before(self, db, tab):
+        album_id, _ = _album(db, "small", "elo", n_votes=11)
+        tab.set_active_album(album_id)
+        tab.go_to_last_page()
+        assert tab.current_page == 2
+        tab.select_all_on_page()
+        self._delete_and_wait(tab)
+        assert tab.current_page == 1 and len(tab.current_vote_ids) == 10
+
+    def test_failure_is_shown_and_keeps_the_votes(self, db, tab, monkeypatch):
+        album_id, _ = _album(db, "small", "elo")
+        tab.set_active_album(album_id)
+        tab.load_data()
+        tab.select_all_on_page()
+
+        def fail(*_args):
+            raise RuntimeError("replay failed")
+
+        monkeypatch.setattr(Database, "_recalculate_ratings", fail)
+        self._delete_and_wait(tab)
+        assert self.errors == ["Failed to delete votes: replay failed"]
+        assert db.get_total_votes(album_id) == 6
+        assert len(tab.selected_votes) == 6
